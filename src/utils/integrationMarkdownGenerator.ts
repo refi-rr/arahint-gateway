@@ -1,6 +1,7 @@
 import { getPolicyPluginById } from '../data/policyCatalog';
 import { GatewayService, HostInfraConfig, Tenant } from '../types/gateway';
 import { DEFAULT_HOST_INFRA_CONFIG } from './gatewayEngine';
+import { resolveProductionPolicy } from './productionBaseline';
 
 export interface IntegrationMarkdownOptions {
   gatewayBaseHost?: string;
@@ -135,13 +136,19 @@ export function generateIntegrationMarkdown(
     sections.push('');
     sections.push(api.description || 'Managed API service published through AegisGate.');
     sections.push('');
+    const p0 = resolveProductionPolicy(api);
     sections.push('### Connection Summary');
     sections.push(`- **Public Gateway Context Path**: \`${gatewayHost}${api.contextPath}\``);
     sections.push(`- **Backend Upstream Target**: \`${api.upstreamBaseUrl}\``);
     sections.push(`- **Active Protocols / Entrypoints**: ${activeEntrypoints.length > 0 ? activeEntrypoints.join(', ') : 'HTTP Proxy'}`);
     sections.push(`- **Load Balancing Strategy**: \`${api.loadBalancerAlgo}\` across ${api.upstreamNodes.length} upstream node(s)`);
     sections.push(`- **Backend Encryption (mTLS)**: ${api.meshMtlsEnabled ? 'Enabled (mutual TLS required between gateway and backend)' : 'Disabled (standard upstream transport)'}`);
-    sections.push(`- **Default Rate Limit**: ${api.rateLimitRpm} requests/minute (burst: ${api.rateLimitBurst})`);
+    sections.push(`- **Rate Limit & NAT Safety**: ${api.rateLimitRpm} req/min (burst: ${api.rateLimitBurst}) keyed by \`${p0.rateLimitKeyStrategy}\` · Redis outage mode: \`${p0.redisFailMode}\``);
+    sections.push(`- **Hardening & Compliance (P0/P1)**: Path normalization ON · Max body \`${Math.round(p0.maxBodyBytes / 1024)} KB\` · OAS validation \`${p0.oasValidationMode}\` · UU PDP PII log scrubbing ${p0.piiScrubbingEnabled ? 'ON' : 'OFF'}${p0.hmacSnapEnabled ? ` · BI SNAP/HMAC signature required (±${p0.hmacTimestampWindowSec}s window)` : ''}${p0.idempotencyRequired ? ' · `Idempotency-Key` required on POST' : ''}`);
+    sections.push(`- **Resilience**: Circuit Breaker (${p0.cbFailureThreshold} failures → ${p0.cbOpenSeconds}s open) · Timeouts (connect ${p0.connectTimeoutMs}ms / read ${p0.readTimeoutMs}ms / write ${p0.writeTimeoutMs}ms) · Safe Idempotent Retries (${p0.safeRetryMaxAttempts})`);
+    if (p0.killSwitchEnabled) {
+      sections.push(`- **EMERGENCY KILL-SWITCH ACTIVE**: Route returns \`HTTP 503\` with \`Retry-After: ${p0.killSwitchRetryAfterSec}\`.`);
+    }
     if (api.cors.enabled) {
       sections.push(`- **CORS Policy**: Allow Origin \`${api.cors.allowOrigin}\`, Methods \`${api.cors.allowMethods.join(', ')}\``);
     }
@@ -238,9 +245,10 @@ export function generateIntegrationMarkdown(
     sections.push('When building or updating the backend service connected to this gateway, follow these rules:');
     sections.push(`1. **Listen on Configured Upstream Host/Port**: Ensure backend instances match \`${api.upstreamBaseUrl}\` (${api.upstreamNodes.map((n) => `\`${n.host}:${n.port}\``).join(', ')}).`);
     sections.push('2. **Expose Health Endpoint**: Provide a fast `GET /health` endpoint returning `HTTP 200 OK` so the gateway load balancer keeps instances in the active pool.');
-    sections.push('3. **Trust Gateway Auth & Rate Limiting**: Do not re-implement duplicate public rate limits; read forwarded identity headers (`X-Tenant-Id`, `X-Request-Id`, `Authorization`) passed by the gateway.');
+    sections.push('3. **Trust Signed Gateway Identity Headers**: Gateway strips untrusted client headers (`X-Tenant-Id`, `X-Verified-Sub`) and re-injects verified claims signed with `X-Aegis-Internal-Sig`.');
     sections.push('4. **Keep `openapi.json` Updated**: Whenever you add or modify backend routes, export updated OpenAPI 3.x JSON and upload it in **APIs → Auto-Generate (OpenAPI / JSON)** so routes, Canvas flows, and Developer Docs stay synchronized.');
-    sections.push('5. **Handle Gateway Error Semantics**: Clients integrating with this gateway must handle `401` (missing/expired key), `429` (rate limit exceeded — honor `Retry-After` header), and `503` (upstream draining/maintenance).');
+    sections.push('5. **Handle RFC 9457 Problem Details Errors**: All gateway rejections (`400`, `401`, `403`, `409` idempotency replay, `413` body limit, `429` rate limit, `503` kill-switch/circuit open) return `application/problem+json` with `{ type, title, status, detail, instance, trace_id }`.');
+    sections.push('6. **Internal Probes & Metrics (`127.0.0.1:9090`)**: Monitor `/livez`, `/readyz`, `/config/version`, and Prometheus `/metrics` (route-template keyed to avoid cardinality explosion).');
     sections.push('');
   }
 

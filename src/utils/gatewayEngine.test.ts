@@ -486,4 +486,152 @@ test('Host PostgreSQL & Host Redis config integrates into YAML, standalone docke
   assert.match(md, /REDIS_URL=/);
 });
 
+test('P0/P1 hardening: path normalization, UU PDP PII scrubbing, NAT-safe rate limit, fail-closed RFC 9457 & safe retry guard', async () => {
+  const {
+    DEFAULT_PRODUCTION_POLICY,
+    buildRateLimitBucketKey,
+    evaluateRedisOutageDecision,
+    isMethodRetrySafe,
+    normalizeGatewayPath,
+    scrubPiiText,
+  } = await import('./productionBaseline');
+
+  // Path normalization & anti-bypass
+  const clean = normalizeGatewayPath('/t/finpay//qris/./v2/payments/');
+  assert.equal(clean.ok, true);
+  if (clean.ok) assert.equal(clean.path, '/t/finpay/qris/v2/payments');
+  assert.equal(normalizeGatewayPath('/t/finpay/../admin').ok, false);
+  assert.equal(normalizeGatewayPath('/t/finpay/%2e%2e/secret').ok, false);
+
+  // UU PDP PII scrubbing
+  const scrubbed = scrubPiiText(
+    'Authorization: Bearer eyJabc.def.ghi | NIK 3174051208910004 | NPWP 01.234.567.8-012.000'
+  );
+  assert.match(scrubbed, /Bearer \[REDACTED\]/);
+  assert.match(scrubbed, /\[REDACTED_NIK\]/);
+  assert.match(scrubbed, /\[REDACTED_NPWP\]/);
+  assert.doesNotMatch(scrubbed, /3174051208910004/);
+
+  // NAT-safe rate limit bucket key differentiates users behind same office NAT IP
+  const keyA = buildRateLimitBucketKey('jwt_sub_tenant', {
+    tenantSlug: 'finpay',
+    serviceSlug: 'qris',
+    jwtSub: 'usr_101',
+    clientIp: '203.0.113.5',
+  });
+  const keyB = buildRateLimitBucketKey('jwt_sub_tenant', {
+    tenantSlug: 'finpay',
+    serviceSlug: 'qris',
+    jwtSub: 'usr_102',
+    clientIp: '203.0.113.5',
+  });
+  assert.notEqual(keyA, keyB);
+
+  // Redis outage fail-open vs fail-closed RFC 9457
+  assert.equal(
+    evaluateRedisOutageDecision(DEFAULT_PRODUCTION_POLICY, '/v2/pay', 'tr-1').action,
+    'LOCAL_FALLBACK'
+  );
+  const closed = evaluateRedisOutageDecision(
+    { ...DEFAULT_PRODUCTION_POLICY, redisFailMode: 'fail_closed' },
+    '/v2/pay',
+    'tr-2'
+  );
+  assert.equal(closed.action, 'REJECT_503');
+  if (closed.action === 'REJECT_503') {
+    assert.equal(closed.problem.status, 503);
+    assert.equal(closed.problem.trace_id, 'tr-2');
+  }
+
+  // Safe retry guard
+  assert.equal(isMethodRetrySafe('GET', false), true);
+  assert.equal(isMethodRetrySafe('POST', false), false);
+  assert.equal(isMethodRetrySafe('POST', true), true);
+});
+
+test('P1 Day-2 Ops: Dry-Run Diff and Maker-Checker Four-Eyes approval enforce different reviewer', async () => {
+  const {
+    DEFAULT_PRODUCTION_POLICY,
+    canApproveRevision,
+    computePolicyDryRunDiff,
+    computeSimpleChecksum,
+  } = await import('./productionBaseline');
+
+  const proposed = {
+    ...DEFAULT_PRODUCTION_POLICY,
+    redisFailMode: 'fail_closed' as const,
+    hmacSnapEnabled: true,
+    oasValidationMode: 'enforce' as const,
+  };
+  const diffs = computePolicyDryRunDiff(DEFAULT_PRODUCTION_POLICY, proposed);
+  assert.equal(diffs.length, 3);
+  assert.ok(diffs.some((d) => d.includes('redisFailMode')));
+  assert.ok(diffs.some((d) => d.includes('hmacSnapEnabled')));
+
+  const revision = {
+    id: 'rev_1',
+    revisionNumber: 1,
+    checksum: computeSimpleChecksum(JSON.stringify(proposed)),
+    diffSummary: diffs.join('; '),
+    createdBy: 'maker@aegisgate.io',
+    status: 'PENDING_APPROVAL' as const,
+    createdAt: '2026-12-17 23:00:00',
+    snapshotPolicy: proposed,
+  };
+
+  // Maker cannot self-approve
+  const selfCheck = canApproveRevision(revision, 'maker@aegisgate.io');
+  assert.equal(selfCheck.allowed, false);
+
+  // Different checker can approve
+  const peerCheck = canApproveRevision(revision, 'checker@aegisgate.io');
+  assert.equal(peerCheck.allowed, true);
+});
+
+test('buildRequestFlowSimulation simulates 200 OK, 401 Auth Denied, and 429 Rate Limit OpenAPI packet flows', async () => {
+  const { MANUAL_CANVAS_PRESETS, parseManualCanvasJson } = await import('./canvasGenerator');
+  const { buildRequestFlowSimulation } = await import('./requestFlowSimulator');
+
+  const sampleTenant: Tenant = {
+    id: 'ten_1',
+    name: 'Nusantara FinPay',
+    slug: 'nusantara-finpay',
+    ownerUid: 'u1',
+    plan: 'enterprise',
+    status: 'active',
+    pqcProfile: 'hybrid_x25519_mlkem768',
+    rateLimitRpm: 1200,
+    createdAtIso: '2026-12-01T00:00:00Z',
+  };
+
+  const manualRes = parseManualCanvasJson(MANUAL_CANVAS_PRESETS[0].json, sampleTenant, 'prod');
+  assert.equal(manualRes.ok, true);
+  if (!manualRes.ok) return;
+
+  // 200 / 201 OK: all 7 stages pass and JSON->XML converter transforms response
+  const okSim = buildRequestFlowSimulation(manualRes.service, 0, 'success_200');
+  assert.equal(okSim.blockedAtStageId, null);
+  assert.equal(okSim.stages.length, 7);
+  assert.ok(okSim.stages.every((s) => s.status === 'pass'));
+  assert.match(okSim.responsePreview.contentType, /application\/xml/);
+  assert.match(okSim.responsePreview.body, /<AegisEnvelope>/);
+
+  // 401 Auth Denied: stops at path_auth and skips downstream/upstream
+  const authSim = buildRequestFlowSimulation(manualRes.service, 0, 'auth_401');
+  assert.equal(authSim.statusCode, 401);
+  assert.equal(authSim.blockedAtStageId, 'path_auth');
+  assert.equal(authSim.stages.find((s) => s.id === 'path_auth')?.status, 'blocked');
+  assert.equal(authSim.stages.find((s) => s.id === 'upstream')?.status, 'skipped');
+  assert.equal(authSim.responsePreview.contentType, 'application/problem+json');
+
+  // 429 Rate Limit: stops at Host Redis stage with Retry-After header
+  const rlSim = buildRequestFlowSimulation(manualRes.service, 0, 'ratelimit_429');
+  assert.equal(rlSim.statusCode, 429);
+  assert.equal(rlSim.blockedAtStageId, 'redis_ratelimit');
+  assert.equal(rlSim.stages.find((s) => s.id === 'redis_ratelimit')?.status, 'blocked');
+  assert.equal(rlSim.stages.find((s) => s.id === 'upstream')?.status, 'skipped');
+  assert.equal(rlSim.responsePreview.headers['Retry-After'], '42');
+});
+
+
 

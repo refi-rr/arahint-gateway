@@ -1258,6 +1258,91 @@ CREATE TABLE IF NOT EXISTS gateway_audit_events (
 );`,
   },
   {
+    id: 'pg_p0_p1',
+    path: 'gateway-rust/migrations/002_p0_p1_production_baseline.sql',
+    role: 'P0+P1 Host PostgreSQL tables: security policies, Maker-Checker revisions, token revocations & usage metering',
+    language: 'sql',
+    content: `-- Run after 001_init_aegisgate.sql:
+-- psql "$DATABASE_URL" -f gateway-rust/migrations/002_p0_p1_production_baseline.sql
+
+CREATE TABLE IF NOT EXISTS gateway_security_policies (
+    service_id                  UUID PRIMARY KEY REFERENCES api_services(id) ON DELETE CASCADE,
+    kill_switch_enabled         BOOLEAN NOT NULL DEFAULT FALSE,
+    kill_switch_retry_after_sec INTEGER NOT NULL DEFAULT 120,
+    rate_limit_key_strategy     TEXT NOT NULL DEFAULT 'jwt_sub_tenant',
+    redis_fail_mode             TEXT NOT NULL DEFAULT 'fail_open',
+    max_body_bytes              BIGINT NOT NULL DEFAULT 2097152,
+    max_json_depth              INTEGER NOT NULL DEFAULT 16,
+    ip_allowlist_cidrs          TEXT[] NOT NULL DEFAULT '{}',
+    ip_denylist_cidrs           TEXT[] NOT NULL DEFAULT '{}',
+    oas_validation_mode         TEXT NOT NULL DEFAULT 'shadow',
+    hmac_snap_enabled           BOOLEAN NOT NULL DEFAULT FALSE,
+    hmac_timestamp_window_sec   INTEGER NOT NULL DEFAULT 300,
+    idempotency_required        BOOLEAN NOT NULL DEFAULT FALSE,
+    pii_scrubbing_enabled       BOOLEAN NOT NULL DEFAULT TRUE,
+    response_cache_ttl_sec      INTEGER NOT NULL DEFAULT 0,
+    cb_failure_threshold        INTEGER NOT NULL DEFAULT 5,
+    cb_open_seconds             INTEGER NOT NULL DEFAULT 30,
+    connect_timeout_ms          INTEGER NOT NULL DEFAULT 1500,
+    read_timeout_ms             INTEGER NOT NULL DEFAULT 8000,
+    write_timeout_ms            INTEGER NOT NULL DEFAULT 5000,
+    safe_retry_max_attempts     INTEGER NOT NULL DEFAULT 2,
+    updated_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS config_revisions (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    service_id          UUID NOT NULL REFERENCES api_services(id) ON DELETE CASCADE,
+    revision_number     INTEGER NOT NULL,
+    environment         TEXT NOT NULL DEFAULT 'prod',
+    config_checksum     TEXT NOT NULL,
+    snapshot_json       JSONB NOT NULL,
+    diff_summary        TEXT NOT NULL,
+    created_by          TEXT NOT NULL,
+    approved_by         TEXT,
+    approval_status     TEXT NOT NULL DEFAULT 'PENDING_APPROVAL',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    approved_at         TIMESTAMPTZ,
+    UNIQUE (service_id, revision_number)
+);
+
+CREATE TABLE IF NOT EXISTS token_revocations (
+    id                  BIGSERIAL PRIMARY KEY,
+    tenant_id           UUID REFERENCES tenants(id) ON DELETE CASCADE,
+    jti                 TEXT,
+    subject_id          TEXT,
+    reason              TEXT NOT NULL,
+    revoked_by          TEXT NOT NULL,
+    expires_at          TIMESTAMPTZ NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);`,
+  },
+  {
+    id: 'security_rs',
+    path: 'gateway-rust/src/security.rs',
+    role: 'P0+P1 Hardening: Path Normalization, RFC 9457, JWT JWKS Cache, BI SNAP HMAC, UU PDP PII Scrubbing & Anti-Spoofing',
+    language: 'rust',
+    content: `// Highlights from gateway-rust/src/security.rs:
+// 1. normalize_request_path(): rejects "..", "%2e", "%2f", and backslashes before ACL/routing
+// 2. build_rfc9457_body(): uniform application/problem+json errors (zero stack trace leak)
+// 3. JwtVerifier: JWKS key caching by kid + exp/iss/aud verification
+// 4. verify_hmac_snap_signature(): constant-time HMAC-SHA512/SHA256 + timestamp replay window
+// 5. scrub_pii(): UU PDP auto-redaction of Bearer tokens, 16-digit NIK, and NPWP before log emit
+// 6. enforce_tenant_anti_spoofing(): strips untrusted X-Tenant-Id & verifies JWT tenant_id + scopes`,
+  },
+  {
+    id: 'resilience_rs',
+    path: 'gateway-rust/src/resilience.rs',
+    role: 'P0+P1 Resilience: Circuit Breaker, Safe Retry Guard, Bounded Async Logger, Prometheus /metrics & Signed LKG Snapshot',
+    language: 'rust',
+    content: `// Highlights from gateway-rust/src/resilience.rs:
+// 1. CircuitBreakerRegistry: Closed -> Open -> Half-Open per upstream with outlier ejection
+// 2. is_retry_safe(): permits retries ONLY on GET/HEAD/OPTIONS/PUT/DELETE or POST with Idempotency-Key
+// 3. BoundedAuditLogger: bounded tokio::mpsc channel with backpressure drop counter (anti-OOM)
+// 4. GatewayMetrics: Prometheus /metrics keyed strictly by route_template (anti cardinality explosion)
+// 5. save_signed_lkg_snapshot() / load_verified_lkg_snapshot(): Autonomous Data Plane survival when DB is down`,
+  },
+  {
     id: 'storage',
     path: 'gateway-rust/src/storage.rs',
     role: 'Host PostgreSQL (sqlx parameterized queries) & Host Redis (distributed rate limit + key cache) connector',

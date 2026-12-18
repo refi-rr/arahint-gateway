@@ -162,6 +162,7 @@ function GatewayWorkspace() {
   const [broadcastMessages, setBroadcastMessages] =
     useState<BroadcastMessage[]>(SEED_BROADCAST_MESSAGES);
   const [docsFocusServiceId, setDocsFocusServiceId] = useState<string | null>(null);
+  const [recentlyImportedApiId, setRecentlyImportedApiId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -990,6 +991,7 @@ function GatewayWorkspace() {
                       onRegisterAndOpenCanvas={(svc) => {
                         handleRegisterService(svc);
                         setSelectedApiId(svc.id);
+                        setRecentlyImportedApiId(svc.id);
                         setApiCatalogMode(false);
                         setApiSubSection('design');
                       }}
@@ -1014,6 +1016,7 @@ function GatewayWorkspace() {
                     {apiSubSection === 'proxy_general' && (
                       <ApiProxyGeneralSection
                         api={activeApi}
+                        actorEmail={firebaseUser?.email || 'admin@aegisgate.io'}
                         onUpdateApi={handleUpdateApi}
                         onDeployApi={handleDeployApi}
                       />
@@ -1047,6 +1050,8 @@ function GatewayWorkspace() {
                         api={activeApi}
                         tenant={tenants.find((t) => t.id === activeApi.tenantId) || tenants[0]}
                         allTenantServices={services.filter((s) => s.tenantId === activeApi.tenantId)}
+                        autoShowFlowDiagram={recentlyImportedApiId === activeApi.id}
+                        onDismissAutoFlowDiagram={() => setRecentlyImportedApiId(null)}
                         onUpdateApi={handleUpdateApi}
                         onDeployApi={handleDeployApi}
                         onOpenAutoCanvasBuilder={() => setApiCatalogMode(true)}

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
@@ -46,11 +47,14 @@ import {
 import { FlowSimulationResult, simulateFlowExecution } from '../utils/canvasGenerator';
 import { executePolicyTransformation } from '../utils/gatewayEngine';
 import { IntegrationMarkdownModal } from './IntegrationMarkdownModal';
+import { RequestFlowDiagram } from './RequestFlowDiagram';
 
 interface PolicyStudioSectionProps {
   api: GatewayService;
   tenant?: Tenant;
   allTenantServices?: GatewayService[];
+  autoShowFlowDiagram?: boolean;
+  onDismissAutoFlowDiagram?: () => void;
   onUpdateApi: (
     apiId: string,
     updater: (curr: GatewayService) => GatewayService,
@@ -90,6 +94,8 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
   api,
   tenant,
   allTenantServices,
+  autoShowFlowDiagram = false,
+  onDismissAutoFlowDiagram,
   onUpdateApi,
   onDeployApi,
   onOpenAutoCanvasBuilder,
@@ -99,6 +105,7 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
   const [selectedFlowId, setSelectedFlowId] = useState<string>(api.policyFlows[0]?.id || '');
   const [outOfSync, setOutOfSync] = useState(false);
   const [mdModalOpen, setMdModalOpen] = useState(false);
+  const [showFlowDiagram, setShowFlowDiagram] = useState(autoShowFlowDiagram);
 
   // Interactive Canvas state: Zoom, HTML5 Drag & Drop, Live Flow Simulation
   const [canvasZoom, setCanvasZoom] = useState<0.85 | 1 | 1.15>(1);
@@ -116,6 +123,12 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
     setFlowSimResult(null);
     setOutOfSync(false);
   }, [api.id]);
+
+  useEffect(() => {
+    if (autoShowFlowDiagram) {
+      setShowFlowDiagram(true);
+    }
+  }, [autoShowFlowDiagram, api.id]);
 
   // Create Flow modal state
   const [creatingFlowScope, setCreatingFlowScope] = useState<{
@@ -557,6 +570,19 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
               Auto-Generate (OpenAPI / JSON)
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setShowFlowDiagram((prev) => !prev)}
+            data-testid="canvas-toggle-flow-diagram-btn"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+              showFlowDiagram
+                ? 'border-indigo-600 bg-indigo-600 text-white hover:bg-indigo-700'
+                : 'border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            {showFlowDiagram ? 'Hide Flow Diagram' : 'Animate Request Flow'}
+          </button>
           {tenant && (
             <button
               type="button"
@@ -592,6 +618,23 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Animated Request Data Flow Diagram (auto-opens after OpenAPI import or toggled anytime) */}
+      {studioTab === 'design' && showFlowDiagram && (
+        <RequestFlowDiagram
+          api={api}
+          autoPlay
+          bannerTitle={
+            autoShowFlowDiagram
+              ? 'OpenAPI Imported Successfully — Animated Request Data Flow'
+              : 'Live Request Data Flow Simulation'
+          }
+          onClose={() => {
+            setShowFlowDiagram(false);
+            onDismissAutoFlowDiagram?.();
+          }}
+        />
+      )}
 
       {/* === TAB 1: DESIGN (GRAVITEE v4 VISUAL POLICY STUDIO) === */}
       {studioTab === 'design' && (

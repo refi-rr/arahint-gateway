@@ -9,6 +9,7 @@ import {
   Tenant,
   UpstreamNode,
 } from '../types/gateway';
+import { resolveProductionPolicy } from './productionBaseline';
 
 export const DEFAULT_HOST_INFRA_CONFIG: HostInfraConfig = {
   pgHost: 'host.docker.internal',
@@ -333,9 +334,11 @@ export function generateHostDockerRunScript(
     '# (No docker-compose required; images are pulled from GitHub Container Registry)',
     'set -euo pipefail',
     '',
-    '# 1. Apply PostgreSQL schema once to your existing host database:',
+    '# 1. Apply PostgreSQL schemas once to your existing host database:',
     `# psql "postgres://<DB_USER>:<DB_PASSWORD>@localhost:${infra.pgPort}/${safePgDb}?sslmode=${infra.pgSslMode}" \\`,
     '#   -f gateway-rust/migrations/001_init_aegisgate.sql',
+    `# psql "postgres://<DB_USER>:<DB_PASSWORD>@localhost:${infra.pgPort}/${safePgDb}?sslmode=${infra.pgSslMode}" \\`,
+    '#   -f gateway-rust/migrations/002_p0_p1_production_baseline.sql',
     '',
     '# 2. Run Rust Gateway Container (connects to Host PostgreSQL & Host Redis via host.docker.internal):',
     'docker run -d \\',
@@ -344,10 +347,14 @@ export function generateHostDockerRunScript(
     '  --add-host=host.docker.internal:host-gateway \\',
     '  -p 8080:8080 \\',
     '  -p 8443:8443 \\',
+    '  -p 127.0.0.1:9090:9090 \\',
     `  -e DATABASE_URL="postgres://<DB_USER>:<DB_PASSWORD>@${safePgHost}:${infra.pgPort}/${safePgDb}?sslmode=${infra.pgSslMode}" \\`,
     `  -e PG_MAX_CONNECTIONS="${infra.pgMaxConnections}" \\`,
     `  -e REDIS_URL="redis://:<REDIS_PASSWORD>@${safeRedisHost}:${infra.redisPort}/${infra.redisDb}" \\`,
     `  -e REDIS_KEY_PREFIX="${safePrefix}" \\`,
+    '  -e AEGIS_JWKS_URL="https://<YOUR_IDP>/.well-known/jwks.json" \\',
+    '  -e AEGIS_SNAPSHOT_SIGNING_SECRET="<32_BYTE_RANDOM_HEX>" \\',
+    '  -e AEGIS_INTERNAL_IDENTITY_SECRET="<32_BYTE_RANDOM_HEX>" \\',
     '  -e AEGIS_CONFIG_PATH="/etc/aegisgate/gateway.yaml" \\',
     '  -e RUST_LOG="info" \\',
     '  -v "$(pwd)/gateway.yaml:/etc/aegisgate/gateway.yaml:ro" \\',
@@ -430,8 +437,22 @@ export function generatePingoraYaml(
     lines.push(`    cors_enabled: ${svc.cors.enabled}`);
     lines.push(`    sharding_tags: [${svc.shardingTags.map((t) => `"${t}"`).join(', ')}]`);
     lines.push(`    flow_execution_mode: "${svc.flowExecutionMode || 'DEFAULT'}"`);
+    const p0 = resolveProductionPolicy(svc);
     lines.push(`    load_balancer: "${svc.loadBalancerAlgo}"`);
     lines.push(`    rate_limit_rpm: ${svc.rateLimitRpm}`);
+    lines.push(`    rate_limit_key_strategy: "${p0.rateLimitKeyStrategy}"`);
+    lines.push(`    redis_fail_mode: "${p0.redisFailMode}"`);
+    lines.push(`    kill_switch_enabled: ${p0.killSwitchEnabled}`);
+    lines.push(`    max_body_bytes: ${p0.maxBodyBytes}`);
+    lines.push(`    max_json_depth: ${p0.maxJsonDepth}`);
+    lines.push(`    oas_validation_mode: "${p0.oasValidationMode}"`);
+    lines.push(`    hmac_snap_enabled: ${p0.hmacSnapEnabled}`);
+    lines.push(`    idempotency_required: ${p0.idempotencyRequired}`);
+    lines.push(`    pii_scrubbing_enabled: ${p0.piiScrubbingEnabled}`);
+    lines.push(`    response_cache_ttl_sec: ${p0.responseCacheTtlSec}`);
+    lines.push(`    circuit_breaker: { failure_threshold: ${p0.cbFailureThreshold}, open_seconds: ${p0.cbOpenSeconds} }`);
+    lines.push(`    timeouts_ms: { connect: ${p0.connectTimeoutMs}, read: ${p0.readTimeoutMs}, write: ${p0.writeTimeoutMs} }`);
+    lines.push(`    safe_retry_max_attempts: ${p0.safeRetryMaxAttempts}`);
     lines.push(`    converter_mode: "${svc.converterMode}"`);
     lines.push(`    oauth_required: ${svc.oauthRequired}`);
     lines.push(

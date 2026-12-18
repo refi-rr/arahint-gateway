@@ -283,7 +283,58 @@ export interface GatewayService {
   apiProperties: ApiPropertyItem[];
   upstreamNodes: UpstreamNode[];
   routes: MappedRoute[];
+  productionPolicy?: ProductionBaselinePolicy;
+  revisions?: MakerCheckerRevision[];
+  revokedTokens?: RevokedTokenEntry[];
   createdAtIso: string;
+}
+
+export type RateLimitKeyStrategy = 'jwt_sub_tenant' | 'api_key' | 'tenant_service' | 'client_ip';
+export type RedisFailMode = 'fail_open' | 'fail_closed';
+export type OasValidationMode = 'off' | 'shadow' | 'enforce';
+
+export interface ProductionBaselinePolicy {
+  killSwitchEnabled: boolean;
+  killSwitchRetryAfterSec: number;
+  rateLimitKeyStrategy: RateLimitKeyStrategy;
+  redisFailMode: RedisFailMode;
+  maxBodyBytes: number;
+  maxJsonDepth: number;
+  ipAllowlistCidrs: string[];
+  ipDenylistCidrs: string[];
+  oasValidationMode: OasValidationMode;
+  hmacSnapEnabled: boolean;
+  hmacTimestampWindowSec: number;
+  idempotencyRequired: boolean;
+  piiScrubbingEnabled: boolean;
+  responseCacheTtlSec: number;
+  cbFailureThreshold: number;
+  cbOpenSeconds: number;
+  connectTimeoutMs: number;
+  readTimeoutMs: number;
+  writeTimeoutMs: number;
+  safeRetryMaxAttempts: number;
+}
+
+export interface MakerCheckerRevision {
+  id: string;
+  revisionNumber: number;
+  checksum: string;
+  diffSummary: string;
+  createdBy: string;
+  approvedBy?: string;
+  status: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' | 'ROLLED_BACK';
+  createdAt: string;
+  snapshotPolicy: ProductionBaselinePolicy;
+}
+
+export interface RevokedTokenEntry {
+  id: string;
+  targetType: 'jti' | 'sub';
+  identifier: string;
+  reason: string;
+  revokedBy: string;
+  revokedAt: string;
 }
 
 export interface OAuthClientRecord {

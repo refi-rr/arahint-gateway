@@ -15,11 +15,13 @@ import {
   ResponseTemplateConfig,
 } from '../types/gateway';
 import { computeDlqBackoffMs, evaluateCorsHeaders } from '../utils/gatewayEngine';
+import { ProductionBaselineSection } from './ProductionBaselineSection';
 
-type ProxySubTab = 'entrypoints' | 'cors' | 'deployments' | 'response_templates';
+type ProxySubTab = 'entrypoints' | 'hardening' | 'cors' | 'deployments' | 'response_templates';
 
 interface ApiProxyGeneralSectionProps {
   api: GatewayService;
+  actorEmail?: string;
   onUpdateApi: (apiId: string, updater: (curr: GatewayService) => GatewayService, auditSummary?: string) => void;
   onDeployApi: (apiId: string) => void;
 }
@@ -28,6 +30,7 @@ const ALL_METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
 
 export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
   api,
+  actorEmail,
   onUpdateApi,
   onDeployApi,
 }) => {
@@ -180,6 +183,7 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
         {(
           [
             ['entrypoints', 'Entrypoints'],
+            ['hardening', 'Hardening & Day-2 Ops'],
             ['cors', 'CORS'],
             ['deployments', 'Deployments'],
             ['response_templates', 'Response Templates'],
@@ -1045,6 +1049,13 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
             )}
           </div>
         </section>
+      )}
+      {subTab === 'hardening' && (
+        <ProductionBaselineSection
+          api={api}
+          actorEmail={actorEmail}
+          onUpdateApi={onUpdateApi}
+        />
       )}
     </div>
   );

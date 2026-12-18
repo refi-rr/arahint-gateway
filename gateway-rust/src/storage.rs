@@ -42,7 +42,7 @@ impl HostDatastores {
                     }
                     Err(err) => {
                         warn!(
-                            "Could not connect to Host PostgreSQL; falling back to gateway.yaml: {}",
+                            "Could not connect to Host PostgreSQL; using LKG snapshot / gateway.yaml: {}",
                             err
                         );
                         None
@@ -59,24 +59,24 @@ impl HostDatastores {
             Ok(redis_url) if !redis_url.trim().is_empty() => match redis::Client::open(redis_url) {
                 Ok(client) => match ConnectionManager::new(client).await {
                     Ok(mgr) => {
-                        info!("Connected to Host Redis for distributed rate limiting & key cache");
+                        info!("Connected to Host Redis (rate limiter, token revocation, idempotency, cache)");
                         Some(mgr)
                     }
                     Err(err) => {
                         warn!(
-                            "Host Redis connection failed; using local in-memory rate limiter: {}",
+                            "Host Redis connection failed; per-route fail_open/fail_closed policy applies: {}",
                             err
                         );
                         None
                     }
                 },
                 Err(err) => {
-                    warn!("Invalid REDIS_URL format; using local rate limiter: {}", err);
+                    warn!("Invalid REDIS_URL format: {}", err);
                     None
                 }
             },
             _ => {
-                info!("REDIS_URL not set; using local in-memory Pingora rate limiter");
+                info!("REDIS_URL not set; local Pingora rate limiter active");
                 None
             }
         };
@@ -88,7 +88,7 @@ impl HostDatastores {
         }
     }
 
-    /// Loads active API routes from Host PostgreSQL using parameterized queries.
+    /// Loads active API routes joined with P0/P1 gateway_security_policies via parameterized SQL.
     pub async fn load_active_routes(&self, environment: &str) -> Option<Vec<RouteRule>> {
         let pool = self.pg_pool.as_ref()?;
         let rows = sqlx::query(
@@ -102,9 +102,30 @@ impl HostDatastores {
                 s.rate_limit_rpm,
                 s.converter_mode,
                 s.oauth_required,
-                s.mesh_mtls_spiffe
+                s.mesh_mtls_spiffe,
+                COALESCE(p.kill_switch_enabled, FALSE) AS kill_switch_enabled,
+                COALESCE(p.kill_switch_retry_after_sec, 120) AS kill_switch_retry_after_sec,
+                COALESCE(p.rate_limit_key_strategy, 'jwt_sub_tenant') AS rate_limit_key_strategy,
+                COALESCE(p.redis_fail_mode, 'fail_open') AS redis_fail_mode,
+                COALESCE(p.max_body_bytes, 2097152) AS max_body_bytes,
+                COALESCE(p.max_json_depth, 16) AS max_json_depth,
+                COALESCE(p.ip_allowlist_cidrs, '{}') AS ip_allowlist_cidrs,
+                COALESCE(p.ip_denylist_cidrs, '{}') AS ip_denylist_cidrs,
+                COALESCE(p.oas_validation_mode, 'shadow') AS oas_validation_mode,
+                COALESCE(p.hmac_snap_enabled, FALSE) AS hmac_snap_enabled,
+                COALESCE(p.hmac_timestamp_window_sec, 300) AS hmac_timestamp_window_sec,
+                COALESCE(p.idempotency_required, FALSE) AS idempotency_required,
+                COALESCE(p.pii_scrubbing_enabled, TRUE) AS pii_scrubbing_enabled,
+                COALESCE(p.response_cache_ttl_sec, 0) AS response_cache_ttl_sec,
+                COALESCE(p.cb_failure_threshold, 5) AS cb_failure_threshold,
+                COALESCE(p.cb_open_seconds, 30) AS cb_open_seconds,
+                COALESCE(p.connect_timeout_ms, 1500) AS connect_timeout_ms,
+                COALESCE(p.read_timeout_ms, 8000) AS read_timeout_ms,
+                COALESCE(p.write_timeout_ms, 5000) AS write_timeout_ms,
+                COALESCE(p.safe_retry_max_attempts, 2) AS safe_retry_max_attempts
             FROM api_services s
             INNER JOIN tenants t ON t.id = s.tenant_id
+            LEFT JOIN gateway_security_policies p ON p.service_id = s.id
             WHERE s.status = 'active'
               AND t.status = 'active'
               AND s.environment = $1
@@ -138,12 +159,39 @@ impl HostDatastores {
                     .unwrap_or_else(|_| "passthrough".to_string()),
                 oauth_required: row.try_get("oauth_required").unwrap_or(true),
                 mesh_mtls_spiffe: row.try_get("mesh_mtls_spiffe").ok(),
+                kill_switch_enabled: row.try_get("kill_switch_enabled").unwrap_or(false),
+                kill_switch_retry_after_sec: row.try_get::<i32, _>("kill_switch_retry_after_sec").unwrap_or(120) as u32,
+                rate_limit_key_strategy: row
+                    .try_get("rate_limit_key_strategy")
+                    .unwrap_or_else(|_| "jwt_sub_tenant".to_string()),
+                redis_fail_mode: row
+                    .try_get("redis_fail_mode")
+                    .unwrap_or_else(|_| "fail_open".to_string()),
+                max_body_bytes: row.try_get::<i64, _>("max_body_bytes").unwrap_or(2_097_152) as usize,
+                max_json_depth: row.try_get::<i32, _>("max_json_depth").unwrap_or(16) as usize,
+                ip_allowlist_cidrs: row.try_get("ip_allowlist_cidrs").unwrap_or_default(),
+                ip_denylist_cidrs: row.try_get("ip_denylist_cidrs").unwrap_or_default(),
+                oas_validation_mode: row
+                    .try_get("oas_validation_mode")
+                    .unwrap_or_else(|_| "shadow".to_string()),
+                hmac_snap_enabled: row.try_get("hmac_snap_enabled").unwrap_or(false),
+                hmac_timestamp_window_sec: row.try_get::<i32, _>("hmac_timestamp_window_sec").unwrap_or(300) as i64,
+                idempotency_required: row.try_get("idempotency_required").unwrap_or(false),
+                pii_scrubbing_enabled: row.try_get("pii_scrubbing_enabled").unwrap_or(true),
+                response_cache_ttl_sec: row.try_get::<i32, _>("response_cache_ttl_sec").unwrap_or(0) as u64,
+                cb_failure_threshold: row.try_get::<i32, _>("cb_failure_threshold").unwrap_or(5) as u32,
+                cb_open_seconds: row.try_get::<i32, _>("cb_open_seconds").unwrap_or(30) as u64,
+                connect_timeout_ms: row.try_get::<i32, _>("connect_timeout_ms").unwrap_or(1500) as u64,
+                read_timeout_ms: row.try_get::<i32, _>("read_timeout_ms").unwrap_or(8000) as u64,
+                write_timeout_ms: row.try_get::<i32, _>("write_timeout_ms").unwrap_or(5000) as u64,
+                safe_retry_max_attempts: row.try_get::<i32, _>("safe_retry_max_attempts").unwrap_or(2) as u32,
+                required_scopes: Vec::new(),
             });
         }
         Some(routes)
     }
 
-    /// Atomic per-minute counter in Host Redis. Returns current request count or None on fallback.
+    /// Atomic per-minute counter in Host Redis. Returns None when Redis is unreachable.
     pub async fn check_redis_rate_limit(&self, bucket_key: &str) -> Option<isize> {
         let mut conn = self.redis_conn.clone()?;
         let redis_key = format!("{}:{}", self.redis_key_prefix, bucket_key);
@@ -153,6 +201,58 @@ impl HostDatastores {
             let _: Result<bool, _> = conn.expire(&redis_key, 60).await;
         }
         Some(count as isize)
+    }
+
+    /// Instant Token Revocation check (logout / offboarding) via Host Redis.
+    pub async fn is_token_revoked(&self, jti: Option<&str>, sub: &str) -> bool {
+        let Some(mut conn) = self.redis_conn.clone() else {
+            return false;
+        };
+        if let Some(id) = jti {
+            let key = format!("aegis:revoked:jti:{}", id);
+            if conn.exists::<_, bool>(&key).await.unwrap_or(false) {
+                return true;
+            }
+        }
+        let sub_key = format!("aegis:revoked:sub:{}", sub);
+        conn.exists::<_, bool>(&sub_key).await.unwrap_or(false)
+    }
+
+    /// Idempotency / Replay Guard via Redis SET NX EX (returns false if duplicate key already processed).
+    pub async fn claim_idempotency_key(
+        &self,
+        tenant_slug: &str,
+        idempotency_key: &str,
+        ttl_secs: u64,
+    ) -> Option<bool> {
+        let mut conn = self.redis_conn.clone()?;
+        let key = format!("aegis:idem:{}:{}", tenant_slug, idempotency_key);
+        let claimed: Option<String> = redis::cmd("SET")
+            .arg(&key)
+            .arg("1")
+            .arg("NX")
+            .arg("EX")
+            .arg(ttl_secs.max(60))
+            .query_async(&mut conn)
+            .await
+            .ok()?;
+        Some(claimed.is_some())
+    }
+
+    /// Optional GET response cache lookup in Host Redis.
+    pub async fn get_cached_response(&self, cache_key: &str) -> Option<String> {
+        let mut conn = self.redis_conn.clone()?;
+        conn.get::<_, Option<String>>(cache_key).await.ok().flatten()
+    }
+
+    /// Stores GET response payload in Host Redis with TTL.
+    pub async fn set_cached_response(&self, cache_key: &str, body: &str, ttl_secs: u64) {
+        if ttl_secs == 0 {
+            return;
+        }
+        if let Some(mut conn) = self.redis_conn.clone() {
+            let _: Result<(), _> = conn.set_ex(cache_key, body, ttl_secs).await;
+        }
     }
 
     /// Validates an incoming X-Api-Key using SHA-256 digest against Host Redis cache -> Host PostgreSQL.
@@ -196,5 +296,23 @@ impl HostDatastores {
             let _: Result<(), _> = conn.set_ex(&cache_key, if valid { "1" } else { "0" }, 30).await;
         }
         valid
+    }
+
+    /// Health probe used by /readyz admin endpoint.
+    pub async fn check_health(&self) -> (bool, bool) {
+        let pg_ok = if let Some(pool) = self.pg_pool.as_ref() {
+            sqlx::query("SELECT 1").execute(pool).await.is_ok()
+        } else {
+            true
+        };
+        let redis_ok = if let Some(mut conn) = self.redis_conn.clone() {
+            redis::cmd("PING")
+                .query_async::<String>(&mut conn)
+                .await
+                .is_ok()
+        } else {
+            true
+        };
+        (pg_ok, redis_ok)
     }
 }

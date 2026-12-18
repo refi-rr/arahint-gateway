@@ -26,6 +26,7 @@ import {
   parseManualCanvasJson,
 } from '../utils/canvasGenerator';
 import { parseOpenApiJson } from '../utils/openapiParser';
+import { RequestFlowDiagram } from './RequestFlowDiagram';
 
 interface ServicesOpenApiSectionProps {
   role: UserRole;
@@ -85,6 +86,68 @@ export const ServicesOpenApiSection: React.FC<ServicesOpenApiSectionProps> = ({
     if (!manualJson.trim() || !effectiveTenant) return null;
     return parseManualCanvasJson(manualJson, effectiveTenant, environment);
   }, [manualJson, effectiveTenant, environment]);
+
+  const previewOpenApiService = useMemo<GatewayService | null>(() => {
+    if (!parsedResult || !parsedResult.ok || !effectiveTenant) return null;
+    const { data } = parsedResult;
+    const safeRpm = Math.max(1, Number(rateLimitRpm) || 300);
+    const host = data.upstreamBaseUrl.replace(/^https?:\/\//, '').split('/')[0] || 'backend.internal';
+    const graviteeDefaults = createDefaultGraviteeApiFields(
+      effectiveTenant.slug,
+      data.slug,
+      safeRpm,
+      data.oauthDetected,
+      data.routes.map((r) => r.upstreamPath)
+    );
+    return {
+      ...graviteeDefaults,
+      id: `preview_${data.slug}`,
+      tenantId: effectiveTenant.id,
+      ownerUid: 'preview_user',
+      environment,
+      name: data.name,
+      slug: data.slug,
+      version: data.version,
+      description: data.description,
+      upstreamBaseUrl: data.upstreamBaseUrl,
+      status: 'active',
+      loadBalancerAlgo: lbAlgo,
+      rateLimitRpm: safeRpm,
+      rateLimitBurst: Math.max(5, Math.round(safeRpm * 0.25)),
+      converterMode,
+      meshMtlsEnabled: meshMtls,
+      oauthRequired: data.oauthDetected,
+      pqcCipherSuite:
+        effectiveTenant.pqcProfile === 'strict_mlkem1024'
+          ? 'TLSv1.3 / ML-KEM-1024 + ML-DSA-87'
+          : 'TLSv1.3 / X25519MLKEM768 + ML-DSA-65',
+      canaryWeightPercent: 0,
+      policyFlows: previewOpenApiFlows,
+      upstreamNodes: [
+        {
+          id: `preview_${data.slug}_n1`,
+          host,
+          port: 8443,
+          weight: 3,
+          activeConnections: 6,
+          healthy: true,
+          region: 'ap-southeast-1a',
+          spiffeId: `spiffe://aegisgate.mesh/ns/${effectiveTenant.slug}/sa/${data.slug}`,
+        },
+      ],
+      routes: data.routes,
+      createdAtIso: new Date().toISOString(),
+    };
+  }, [
+    parsedResult,
+    effectiveTenant,
+    rateLimitRpm,
+    environment,
+    lbAlgo,
+    converterMode,
+    meshMtls,
+    previewOpenApiFlows,
+  ]);
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -641,6 +704,25 @@ export const ServicesOpenApiSection: React.FC<ServicesOpenApiSectionProps> = ({
           </div>
         )}
       </section>
+
+      {/* Live Animated Request Data Flow Diagram (triggers automatically when OpenAPI JSON or Manual JSON parses successfully) */}
+      {builderTab === 'openapi' && previewOpenApiService && (
+        <RequestFlowDiagram
+          api={previewOpenApiService}
+          autoPlay
+          bannerTitle="OpenAPI Import Ready — Animated Request Data Flow Simulation"
+          bannerSubtitle="Preview live packet flow across PQC TLS, Auth Guard, Host Redis Rate Limit, Policy Canvas, Load Balancer, and Backend Upstream before or after deploying."
+        />
+      )}
+
+      {builderTab === 'manual' && manualParsed?.ok && (
+        <RequestFlowDiagram
+          api={manualParsed.service}
+          autoPlay
+          bannerTitle="Manual JSON Blueprint — Animated Request Data Flow Simulation"
+          bannerSubtitle="Live packet simulation matching the endpoints, authentication plan, rate limit, and converters in your JSON blueprint."
+        />
+      )}
 
       {/* Registered Backend Services Table */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
