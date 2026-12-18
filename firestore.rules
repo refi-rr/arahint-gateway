@@ -1,0 +1,294 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlug(slug) {
+      return slug is string && slug.size() >= 1 && slug.size() <= 64 && slug.matches('^[a-z0-9\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'refito.backup002@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Validation Blueprints (Pillar 2)
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'tenantId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'tenantId', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.role in ['tenant', 'admin']
+        && isValidId(data.tenantId) && data.tenantId.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['email', 'grantedAt'])
+        && data.keys().hasOnly(['email', 'grantedAt'])
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.grantedAt is timestamp;
+    }
+
+    function isValidTenant(data) {
+      return data.keys().hasAll(['id', 'name', 'slug', 'ownerUid', 'plan', 'status', 'pqcProfile', 'rateLimitRpm', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'slug', 'ownerUid', 'plan', 'status', 'pqcProfile', 'rateLimitRpm', 'createdAt', 'updatedAt'])
+        && isValidId(data.id) && data.id.size() <= 64
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && isValidSlug(data.slug)
+        && isValidId(data.ownerUid)
+        && data.plan in ['starter', 'growth', 'enterprise']
+        && data.status in ['active', 'suspended']
+        && data.pqcProfile in ['hybrid_x25519_mlkem768', 'strict_mlkem1024', 'classical_fallback']
+        && data.rateLimitRpm is number && data.rateLimitRpm >= 10 && data.rateLimitRpm <= 1000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGatewayService(data) {
+      return data.keys().hasAll([
+          'id', 'tenantId', 'ownerUid', 'name', 'slug', 'version', 'description',
+          'upstreamBaseUrl', 'status', 'loadBalancerAlgo', 'rateLimitRpm', 'rateLimitBurst',
+          'converterMode', 'meshMtlsEnabled', 'oauthRequired', 'pqcCipherSuite',
+          'routeCount', 'routes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'tenantId', 'ownerUid', 'name', 'slug', 'version', 'description',
+          'upstreamBaseUrl', 'status', 'loadBalancerAlgo', 'rateLimitRpm', 'rateLimitBurst',
+          'converterMode', 'meshMtlsEnabled', 'oauthRequired', 'pqcCipherSuite',
+          'routeCount', 'routes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id) && data.id.size() <= 64
+        && isValidId(data.tenantId) && data.tenantId.size() <= 64
+        && isValidId(data.ownerUid)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isValidSlug(data.slug)
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 32
+        && data.description is string && data.description.size() <= 600
+        && data.upstreamBaseUrl is string && data.upstreamBaseUrl.size() >= 8 && data.upstreamBaseUrl.size() <= 300
+        && data.status in ['active', 'paused', 'deprecated']
+        && data.loadBalancerAlgo in ['round_robin', 'least_conn', 'weighted', 'ketama_hash']
+        && data.rateLimitRpm is number && data.rateLimitRpm >= 1 && data.rateLimitRpm <= 1000000
+        && data.rateLimitBurst is number && data.rateLimitBurst >= 1 && data.rateLimitBurst <= 100000
+        && data.converterMode in ['passthrough', 'json_to_xml', 'xml_to_json', 'grpc_transcode', 'envelope_wrap']
+        && data.meshMtlsEnabled is bool
+        && data.oauthRequired is bool
+        && data.pqcCipherSuite is string && data.pqcCipherSuite.size() >= 3 && data.pqcCipherSuite.size() <= 64
+        && data.routeCount is number && data.routeCount >= 0 && data.routeCount <= 40
+        && data.routes is list && data.routes.size() <= 40
+        && (data.routes.size() == 0 || data.routes[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOAuthClient(data) {
+      return data.keys().hasAll([
+          'id', 'tenantId', 'ownerUid', 'name', 'clientIdPublic', 'secretPrefix',
+          'grantTypes', 'scopes', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'tenantId', 'ownerUid', 'name', 'clientIdPublic', 'secretPrefix',
+          'grantTypes', 'scopes', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id) && data.id.size() <= 64
+        && isValidId(data.tenantId) && data.tenantId.size() <= 64
+        && isValidId(data.ownerUid)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.clientIdPublic is string && data.clientIdPublic.size() >= 8 && data.clientIdPublic.size() <= 80
+        && data.secretPrefix is string && data.secretPrefix.size() >= 4 && data.secretPrefix.size() <= 24
+        && data.grantTypes is list && data.grantTypes.size() >= 1 && data.grantTypes.size() <= 4
+        && data.grantTypes[0] is string
+        && data.scopes is list && data.scopes.size() <= 12
+        && (data.scopes.size() == 0 || data.scopes[0] is string)
+        && data.status in ['active', 'revoked']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Users collection (PII isolated)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().role == 'tenant' || isBootstrappedAdmin());
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Admins registry
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isValidAdminRecord(incoming())
+        && incoming().grantedAt == request.time
+        && isAdmin();
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidAdminRecord(incoming())
+        && incoming().grantedAt == existing().grantedAt
+        && isAdmin();
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Tenants collection
+    match /tenants/{tenantId} {
+      allow get: if isValidId(tenantId) && (isAdmin() || (isSignedIn() && existing().ownerUid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerified()
+        && isValidId(tenantId)
+        && isValidTenant(incoming())
+        && incoming().id == tenantId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(tenantId)
+        && isValidTenant(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            existing().ownerUid == request.auth.uid
+            && existing().status != 'suspended'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'pqcProfile', 'rateLimitRpm', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(tenantId) && isAdmin();
+    }
+
+    // Registered Backend Services (OpenAPI auto-mapped)
+    match /services/{serviceId} {
+      allow get: if isValidId(serviceId) && (isAdmin() || (isSignedIn() && existing().ownerUid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerified()
+        && isValidId(serviceId)
+        && isValidGatewayService(incoming())
+        && incoming().id == serviceId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/tenants/$(incoming().tenantId))
+        && (
+          isAdmin() ||
+          get(/databases/$(database)/documents/tenants/$(incoming().tenantId)).data.ownerUid == request.auth.uid
+        );
+      allow update: if isVerified()
+        && isValidId(serviceId)
+        && isValidGatewayService(incoming())
+        && incoming().id == existing().id
+        && incoming().tenantId == existing().tenantId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            existing().ownerUid == request.auth.uid
+            && existing().status != 'deprecated'
+            && (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'version', 'description', 'upstreamBaseUrl', 'status',
+                'loadBalancerAlgo', 'rateLimitRpm', 'rateLimitBurst',
+                'converterMode', 'meshMtlsEnabled', 'oauthRequired',
+                'pqcCipherSuite', 'routeCount', 'routes', 'updatedAt'
+              ])
+            )
+          )
+        );
+      allow delete: if isValidId(serviceId) && (isAdmin() || (isVerified() && existing().ownerUid == request.auth.uid));
+    }
+
+    // OAuth2 Clients
+    match /oauthClients/{clientId} {
+      allow get: if isValidId(clientId) && (isAdmin() || (isSignedIn() && existing().ownerUid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerified()
+        && isValidId(clientId)
+        && isValidOAuthClient(incoming())
+        && incoming().id == clientId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/tenants/$(incoming().tenantId))
+        && (
+          isAdmin() ||
+          get(/databases/$(database)/documents/tenants/$(incoming().tenantId)).data.ownerUid == request.auth.uid
+        );
+      allow update: if isVerified()
+        && isValidId(clientId)
+        && isValidOAuthClient(incoming())
+        && incoming().id == existing().id
+        && incoming().tenantId == existing().tenantId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().clientIdPublic == existing().clientIdPublic
+        && incoming().secretPrefix == existing().secretPrefix
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            existing().ownerUid == request.auth.uid
+            && existing().status != 'revoked'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'scopes', 'status', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(clientId) && (isAdmin() || (isVerified() && existing().ownerUid == request.auth.uid));
+    }
+  }
+}

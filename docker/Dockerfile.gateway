@@ -1,0 +1,22 @@
+# Stage 1: Prepare Cargo dependency recipe (built ONLY on GitHub Actions Runner)
+FROM lukemathwalker/cargo-chef:latest-rust-1.83 AS chef
+WORKDIR /app
+
+FROM chef AS planner
+COPY gateway-rust/ .
+RUN cargo chef prepare --recipe-path recipe.json
+
+# Stage 2: Build cached Rust dependencies & release binary
+FROM chef AS builder
+COPY --from=planner /app/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json
+COPY gateway-rust/ .
+RUN cargo build --release --bin aegisgate-proxy
+
+# Stage 3: Minimal Distroless Runtime (No Rust toolchain on production server)
+FROM gcr.io/distroless/cc-debian12:nonroot
+WORKDIR /etc/aegisgate
+COPY --from=builder /app/target/release/aegisgate-proxy /usr/local/bin/aegisgate-proxy
+EXPOSE 8080 8443 9090
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/aegisgate-proxy"]

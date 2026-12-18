@@ -1,0 +1,8 @@
+{
+  "name": "AegisGate",
+  "description": "High-performance Rust Pingora API Gateway control plane with multi-tenant OpenAPI auto-mapping, rate limiting, message conversion, load balancing, service mesh, OAuth2, interactive tenant API docs, and post-quantum cryptography.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

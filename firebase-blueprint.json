@@ -1,0 +1,158 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated platform user profile with strict PII isolation and tenant binding.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 100 },
+        "role": { "type": "string", "enum": ["tenant", "admin"] },
+        "tenantId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "tenantId", "createdAt", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted RBAC registry mapping verified admin user UIDs.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "grantedAt"]
+    },
+    "Tenant": {
+      "title": "Tenant",
+      "description": "Multi-tenant organization registered in the AegisGate API Gateway.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 100 },
+        "slug": { "type": "string", "maxLength": 64, "pattern": "^[a-z0-9\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "plan": { "type": "string", "enum": ["starter", "growth", "enterprise"] },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "pqcProfile": {
+          "type": "string",
+          "enum": ["hybrid_x25519_mlkem768", "strict_mlkem1024", "classical_fallback"]
+        },
+        "rateLimitRpm": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "slug", "ownerUid", "plan", "status", "pqcProfile", "rateLimitRpm", "createdAt", "updatedAt"]
+    },
+    "GatewayService": {
+      "title": "GatewayService",
+      "description": "Backend API service registered via OpenAPI JSON auto-mapping with routing, rate limiting, converter, load balancer, service mesh, and PQC settings.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "slug": { "type": "string", "maxLength": 64, "pattern": "^[a-z0-9\\-]+$" },
+        "version": { "type": "string", "maxLength": 32 },
+        "description": { "type": "string", "maxLength": 600 },
+        "upstreamBaseUrl": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["active", "paused", "deprecated"] },
+        "loadBalancerAlgo": {
+          "type": "string",
+          "enum": ["round_robin", "least_conn", "weighted", "ketama_hash"]
+        },
+        "rateLimitRpm": { "type": "number" },
+        "rateLimitBurst": { "type": "number" },
+        "converterMode": {
+          "type": "string",
+          "enum": ["passthrough", "json_to_xml", "xml_to_json", "grpc_transcode", "envelope_wrap"]
+        },
+        "meshMtlsEnabled": { "type": "boolean" },
+        "oauthRequired": { "type": "boolean" },
+        "pqcCipherSuite": { "type": "string", "maxLength": 64 },
+        "routeCount": { "type": "number" },
+        "routes": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "tenantId",
+        "ownerUid",
+        "name",
+        "slug",
+        "version",
+        "description",
+        "upstreamBaseUrl",
+        "status",
+        "loadBalancerAlgo",
+        "rateLimitRpm",
+        "rateLimitBurst",
+        "converterMode",
+        "meshMtlsEnabled",
+        "oauthRequired",
+        "pqcCipherSuite",
+        "routeCount",
+        "routes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OAuthClient": {
+      "title": "OAuthClient",
+      "description": "OAuth2 application credentials metadata (no plaintext secrets stored) scoped to a tenant.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 100 },
+        "clientIdPublic": { "type": "string", "maxLength": 80 },
+        "secretPrefix": { "type": "string", "maxLength": 24 },
+        "grantTypes": { "type": "array" },
+        "scopes": { "type": "array" },
+        "status": { "type": "string", "enum": ["active", "revoked"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "tenantId",
+        "ownerUid",
+        "name",
+        "clientIdPublic",
+        "secretPrefix",
+        "grantTypes",
+        "scopes",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profiles isolated to the owner and verified admins."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Verified platform admin registry."
+    },
+    "/tenants/{tenantId}": {
+      "schema": { "$ref": "#/entities/Tenant" },
+      "description": "Tenant organizations managed by platform admins or their tenant owner."
+    },
+    "/services/{serviceId}": {
+      "schema": { "$ref": "#/entities/GatewayService" },
+      "description": "OpenAPI auto-mapped backend services and gateway policies scoped to tenant owner or admin."
+    },
+    "/oauthClients/{clientId}": {
+      "schema": { "$ref": "#/entities/OAuthClient" },
+      "description": "Tenant OAuth2 client registrations without plaintext secrets."
+    }
+  }
+}

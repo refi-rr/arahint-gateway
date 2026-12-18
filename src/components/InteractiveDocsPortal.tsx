@@ -1,0 +1,799 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { Check, Copy, FileText, KeyRound, Play, Shield, Terminal, Trash2 } from 'lucide-react';
+import { IntegrationMarkdownModal } from './IntegrationMarkdownModal';
+import {
+  ApiPlan,
+  GatewayExecutionTrace,
+  GatewayLogEntry,
+  GatewayService,
+  HttpMethod,
+  MappedRoute,
+  Tenant,
+  UserRole,
+} from '../types/gateway';
+import {
+  convertPayload,
+  evaluateRateLimit,
+  generateCodeSnippet,
+  selectUpstreamNode,
+} from '../utils/gatewayEngine';
+
+interface InteractiveDocsPortalProps {
+  role: UserRole;
+  tenants: Tenant[];
+  activeTenantId: string;
+  services: GatewayService[];
+  initialServiceId?: string | null;
+  onSelectTenant: (tenantId: string) => void;
+  onRecordLog?: (entry: GatewayLogEntry) => void;
+}
+
+const METHOD_COLOR: Record<HttpMethod, string> = {
+  GET: 'text-emerald-700 dark:text-emerald-400',
+  POST: 'text-blue-700 dark:text-blue-400',
+  PUT: 'text-amber-700 dark:text-amber-400',
+  PATCH: 'text-violet-700 dark:text-violet-400',
+  DELETE: 'text-red-700 dark:text-red-400',
+};
+
+export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
+  role,
+  tenants,
+  activeTenantId,
+  services,
+  initialServiceId,
+  onSelectTenant,
+  onRecordLog,
+}) => {
+  const tenant = tenants.find((t) => t.id === activeTenantId) || tenants[0];
+  const tenantServices = useMemo(
+    () => services.filter((s) => s.tenantId === tenant?.id),
+    [services, tenant?.id]
+  );
+
+  const [selectedServiceId, setSelectedServiceId] = useState<string>(
+    initialServiceId || tenantServices[0]?.id || ''
+  );
+  const selectedService =
+    tenantServices.find((s) => s.id === selectedServiceId) || tenantServices[0];
+
+  const [selectedRouteId, setSelectedRouteId] = useState<string>(
+    selectedService?.routes[0]?.id || ''
+  );
+  const selectedRoute: MappedRoute | undefined =
+    selectedService?.routes.find((r) => r.id === selectedRouteId) ||
+    selectedService?.routes[0];
+
+  const [paramValues, setParamValues] = useState<Record<string, string>>({});
+  const [bearerToken, setBearerToken] = useState('');
+  const [subscriptions, setSubscriptions] = useState<
+    Record<
+      string,
+      { planId: string; planName: string; securityType: ApiPlan['securityType']; credential: string; issuedAt: string }
+    >
+  >({});
+  const [copiedKey, setCopiedKey] = useState(false);
+  const [mdModalOpen, setMdModalOpen] = useState(false);
+  const [bodyDraft, setBodyDraft] = useState<string>(selectedRoute?.requestBodyExample || '');
+  const [snippetLang, setSnippetLang] = useState<'curl' | 'typescript' | 'rust'>('curl');
+  const [copiedSnippet, setCopiedSnippet] = useState(false);
+
+  // Live gateway pipeline execution state
+  const [rateBuckets, setRateBuckets] = useState<Record<string, number[]>>({});
+  const [lbSeq, setLbSeq] = useState(0);
+  const [trace, setTrace] = useState<GatewayExecutionTrace | null>(null);
+
+  const activeSubscription = selectedService ? subscriptions[selectedService.id] : undefined;
+
+  const handleSubscribePlan = (plan: ApiPlan) => {
+    if (!selectedService || !tenant) return;
+    const prefix =
+      plan.securityType === 'OAUTH2'
+        ? 'ag_oauth2'
+        : plan.securityType === 'JWT'
+          ? 'ag_jwt'
+          : plan.securityType === 'KEY_LESS'
+            ? 'KEY_LESS_OPEN'
+            : 'ag_key';
+    const tokenSuffix = Math.random().toString(36).slice(2, 10);
+    const issued =
+      plan.securityType === 'KEY_LESS'
+        ? ''
+        : `${prefix}_${tenant.slug}_${selectedService.slug.slice(0, 8)}_${tokenSuffix}`;
+
+    setSubscriptions((prev) => ({
+      ...prev,
+      [selectedService.id]: {
+        planId: plan.id,
+        planName: plan.name,
+        securityType: plan.securityType,
+        credential: issued,
+        issuedAt: new Date().toLocaleTimeString(),
+      },
+    }));
+    setBearerToken(issued);
+    setCopiedKey(false);
+    setTrace(null);
+  };
+
+  const handleRevokeSubscription = () => {
+    if (!selectedService) return;
+    setSubscriptions((prev) => {
+      const next = { ...prev };
+      delete next[selectedService.id];
+      return next;
+    });
+    setBearerToken('');
+    setTrace(null);
+  };
+
+  useEffect(() => {
+    if (initialServiceId && tenantServices.some((s) => s.id === initialServiceId)) {
+      setSelectedServiceId(initialServiceId);
+    }
+  }, [initialServiceId, tenantServices]);
+
+  useEffect(() => {
+    if (selectedService) {
+      const existingSub = subscriptions[selectedService.id];
+      setBearerToken(existingSub ? existingSub.credential : '');
+    }
+  }, [selectedService?.id]);
+
+  useEffect(() => {
+    if (selectedRoute) {
+      setBodyDraft(selectedRoute.requestBodyExample || '');
+      const defaults: Record<string, string> = {};
+      for (const p of selectedRoute.params) {
+        defaults[p.name] = p.example || `sample_${p.name}`;
+      }
+      setParamValues(defaults);
+      setTrace(null);
+    }
+  }, [selectedRoute?.id]);
+
+  const resolvedGatewayPath = useMemo(() => {
+    if (!selectedRoute) return '';
+    let path = selectedRoute.gatewayPath;
+    for (const p of selectedRoute.params) {
+      if (p.in === 'path') {
+        path = path.replace(`{${p.name}}`, encodeURIComponent(paramValues[p.name] || p.example || '123'));
+      }
+    }
+    const queryParams = selectedRoute.params
+      .filter((p) => p.in === 'query' && paramValues[p.name])
+      .map((p) => `${encodeURIComponent(p.name)}=${encodeURIComponent(paramValues[p.name])}`);
+    return queryParams.length > 0 ? `${path}?${queryParams.join('&')}` : path;
+  }, [selectedRoute, paramValues]);
+
+  const codeSnippet = useMemo(() => {
+    if (!selectedRoute) return '';
+    return generateCodeSnippet(
+      snippetLang,
+      'https://gateway.aegisgate.internal:8443',
+      { ...selectedRoute, gatewayPath: resolvedGatewayPath },
+      bearerToken,
+      bodyDraft
+    );
+  }, [snippetLang, selectedRoute, resolvedGatewayPath, bearerToken, bodyDraft]);
+
+  const handleExecuteRequest = () => {
+    if (!selectedService || !selectedRoute || !tenant) return;
+    const now = Date.now();
+    const pqcHandshake =
+      tenant.pqcProfile === 'strict_mlkem1024'
+        ? 'TLSv1.3 / ML-KEM-1024 + ML-DSA-87'
+        : tenant.pqcProfile === 'hybrid_x25519_mlkem768'
+          ? 'TLSv1.3 / X25519MLKEM768 + ML-DSA-65'
+          : 'TLSv1.3 / X25519';
+
+    const emitLog = (status: number, latencyMs: number, upstreamNode: string) => {
+      const activeEp =
+        selectedService.entrypoints.find((e) => e.enabled)?.name || 'HTTP Proxy';
+      onRecordLog?.({
+        id: `log_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        apiId: selectedService.id,
+        method: selectedRoute.method,
+        path: resolvedGatewayPath,
+        status,
+        latencyMs,
+        entrypoint: activeEp,
+        pqcCipher: pqcHandshake.replace('TLSv1.3 / ', ''),
+        upstreamNode,
+        timestamp: new Date().toLocaleTimeString(),
+      });
+    };
+
+    // 1. Service Status Check
+    if (selectedService.status !== 'active') {
+      emitLog(503, 1.4, 'none');
+      setTrace({
+        status: 503,
+        statusText: 'Service Paused',
+        latencyMs: 1.4,
+        selectedNode: 'none',
+        pqcHandshake,
+        mtlsIdentity: 'unrouted',
+        rateLimitRemaining: selectedService.rateLimitRpm,
+        rateLimitTotal: selectedService.rateLimitRpm,
+        converterApplied: selectedService.converterMode,
+        responseContentType: 'application/json',
+        responseHeaders: { 'X-Aegis-Gateway': 'Pingora-Rust', 'X-Aegis-Crypto': pqcHandshake },
+        responseBody: JSON.stringify(
+          { error: 'service_paused', message: `Service "${selectedService.name}" is currently paused.` },
+          null,
+          2
+        ),
+        executedAt: new Date().toLocaleTimeString(),
+      });
+      return;
+    }
+
+    // 2. Plan Key / OAuth2 Enforcement (allows KEY_LESS subscribed plan through without token)
+    const isKeylessSubscribed = activeSubscription?.securityType === 'KEY_LESS';
+    if (
+      (selectedService.oauthRequired || selectedRoute.requiresAuth) &&
+      !isKeylessSubscribed &&
+      !bearerToken.trim()
+    ) {
+      emitLog(401, 0.9, 'edge-auth-filter');
+      setTrace({
+        status: 401,
+        statusText: 'Unauthorized',
+        latencyMs: 0.9,
+        selectedNode: 'edge-auth-filter',
+        pqcHandshake,
+        mtlsIdentity: 'unauthenticated',
+        rateLimitRemaining: selectedService.rateLimitRpm,
+        rateLimitTotal: selectedService.rateLimitRpm,
+        converterApplied: 'passthrough',
+        responseContentType: 'application/json',
+        responseHeaders: {
+          'WWW-Authenticate': 'Bearer realm="aegisgate"',
+          'X-Aegis-Crypto': pqcHandshake,
+        },
+        responseBody: JSON.stringify(
+          {
+            error: 'unauthorized',
+            message: 'Missing OAuth2 Bearer token for protected tenant endpoint.',
+            requiredScopes: selectedRoute.scopes,
+          },
+          null,
+          2
+        ),
+        executedAt: new Date().toLocaleTimeString(),
+      });
+      return;
+    }
+
+    // 3. Sliding Window Rate Limiter
+    const rlKey = `${tenant.slug}:${selectedService.slug}`;
+    const rl = evaluateRateLimit(rateBuckets, rlKey, selectedService.rateLimitRpm, now);
+    setRateBuckets(rl.nextState);
+    if (!rl.allowed) {
+      emitLog(429, 0.7, 'pingora-rate-limiter');
+      setTrace({
+        status: 429,
+        statusText: 'Too Many Requests',
+        latencyMs: 0.7,
+        selectedNode: 'pingora-rate-limiter',
+        pqcHandshake,
+        mtlsIdentity: 'throttled-at-edge',
+        rateLimitRemaining: 0,
+        rateLimitTotal: selectedService.rateLimitRpm,
+        converterApplied: 'passthrough',
+        responseContentType: 'application/json',
+        responseHeaders: {
+          'X-RateLimit-Limit': String(selectedService.rateLimitRpm),
+          'X-RateLimit-Remaining': '0',
+          'Retry-After': String(rl.retryAfterSec),
+          'X-Aegis-Crypto': pqcHandshake,
+        },
+        responseBody: JSON.stringify(
+          {
+            error: 'rate_limit_exceeded',
+            limitRpm: selectedService.rateLimitRpm,
+            retryAfterSeconds: rl.retryAfterSec,
+          },
+          null,
+          2
+        ),
+        executedAt: new Date().toLocaleTimeString(),
+      });
+      return;
+    }
+
+    // 4. Load Balancer Node Selection
+    const picked = selectUpstreamNode(
+      selectedService.upstreamNodes,
+      selectedService.loadBalancerAlgo,
+      lbSeq,
+      resolvedGatewayPath
+    );
+    setLbSeq((n) => n + 1);
+
+    if (!picked) {
+      emitLog(503, 1.8, 'circuit-open');
+      setTrace({
+        status: 503,
+        statusText: 'No Healthy Upstreams',
+        latencyMs: 1.8,
+        selectedNode: 'none',
+        pqcHandshake,
+        mtlsIdentity: 'circuit-open',
+        rateLimitRemaining: rl.remaining,
+        rateLimitTotal: selectedService.rateLimitRpm,
+        converterApplied: selectedService.converterMode,
+        responseContentType: 'application/json',
+        responseHeaders: { 'X-Aegis-Crypto': pqcHandshake },
+        responseBody: JSON.stringify(
+          { error: 'upstream_unavailable', message: 'All upstream nodes are currently draining.' },
+          null,
+          2
+        ),
+        executedAt: new Date().toLocaleTimeString(),
+      });
+      return;
+    }
+
+    // 5. Message Converter
+    const converted = convertPayload(selectedRoute.responseExample, selectedService.converterMode);
+    const finalBody = converted.ok ? converted.output : selectedRoute.responseExample;
+    const finalContentType = converted.ok ? converted.contentType : 'application/json';
+    const finalStatus = selectedRoute.method === 'POST' ? 201 : 200;
+    const finalLatency = Number((2.1 + (lbSeq % 5) * 0.4).toFixed(1));
+    emitLog(finalStatus, finalLatency, `${picked.host}:${picked.port}`);
+
+    setTrace({
+      status: finalStatus,
+      statusText: selectedRoute.method === 'POST' ? 'Created' : 'OK',
+      latencyMs: finalLatency,
+      selectedNode: `${picked.host}:${picked.port} (${picked.region})`,
+      pqcHandshake,
+      mtlsIdentity: selectedService.meshMtlsEnabled ? picked.spiffeId : 'mTLS disabled',
+      rateLimitRemaining: rl.remaining,
+      rateLimitTotal: selectedService.rateLimitRpm,
+      converterApplied: selectedService.converterMode,
+      responseContentType: finalContentType,
+      responseHeaders: {
+        'Content-Type': finalContentType,
+        'X-Aegis-Upstream': `${picked.host}:${picked.port}`,
+        'X-Aegis-LB-Strategy': selectedService.loadBalancerAlgo,
+        'X-Aegis-Crypto': pqcHandshake,
+        'X-RateLimit-Limit': String(selectedService.rateLimitRpm),
+        'X-RateLimit-Remaining': String(rl.remaining),
+      },
+      responseBody: finalBody,
+      executedAt: new Date().toLocaleTimeString(),
+    });
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Portal Header Bar */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            Interactive API Documentation — {tenant?.name || 'Tenant'}
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            Auto-generated from uploaded <code className="font-mono">openapi.json</code> specifications · Base URL:{' '}
+            <code className="font-mono text-slate-700 dark:text-slate-300 break-all">
+              https://gateway.aegisgate.internal:8443/t/{tenant?.slug}
+            </code>
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          {selectedService && tenant && (
+            <button
+              type="button"
+              onClick={() => setMdModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors whitespace-nowrap"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              Export Integration .md
+            </button>
+          )}
+          {role === 'admin' && (
+            <div className="flex items-center gap-2">
+              <label htmlFor="portal-tenant-switch" className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                Preview Tenant Portal:
+              </label>
+              <select
+                id="portal-tenant-switch"
+                value={tenant?.id || ''}
+                onChange={(e) => {
+                  onSelectTenant(e.target.value);
+                  setTrace(null);
+                }}
+                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+              >
+                {tenants.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {tenantServices.length === 0 ? (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-12 text-center">
+          <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+            No API documentation generated for {tenant?.name} yet
+          </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Upload an <code className="font-mono">openapi.json</code> file in &quot;Services &amp; OpenAPI&quot; to publish interactive docs automatically.
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left Column: Auto-Generated Endpoint Tree */}
+          <aside className="lg:col-span-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
+              Published Services &amp; Endpoints
+            </div>
+            <div className="divide-y divide-slate-200 dark:divide-slate-800">
+              {tenantServices.map((svc) => (
+                <div key={svc.id} className="p-3 space-y-1.5">
+                  <div className="px-2 flex items-baseline justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {svc.name}
+                    </span>
+                    <span className="text-[11px] font-mono text-slate-400 shrink-0">
+                      v{svc.version}
+                    </span>
+                  </div>
+                  <div className="space-y-0.5">
+                    {svc.routes.map((rt) => {
+                      const active = selectedRoute?.id === rt.id && selectedService?.id === svc.id;
+                      return (
+                        <button
+                          key={rt.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedServiceId(svc.id);
+                            setSelectedRouteId(rt.id);
+                          }}
+                          className={`w-full text-left px-2.5 py-2 rounded-lg transition-colors flex items-center gap-2.5 ${
+                            active
+                              ? 'bg-blue-50 dark:bg-blue-950/40 text-slate-900 dark:text-slate-100'
+                              : 'hover:bg-slate-50 dark:hover:bg-slate-800/50 text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          <span
+                            className={`font-mono text-[11px] font-semibold w-12 shrink-0 ${METHOD_COLOR[rt.method]}`}
+                          >
+                            {rt.method}
+                          </span>
+                          <span className="text-xs font-mono truncate">{rt.upstreamPath}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </aside>
+
+          {/* Right Column: Client Key Subscription + Interactive Runner & Code Snippets */}
+          {selectedService && selectedRoute && (
+            <div className="lg:col-span-8 space-y-6 min-w-0">
+              {/* Step 1: Client Plan Subscription & API Key Issuance */}
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                      <KeyRound className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                      Step 1: Subscribe to API Plan &amp; Obtain Client Key
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      Clients must subscribe to a published plan to receive an API Key or OAuth2 Token before accessing backend endpoints.
+                    </p>
+                  </div>
+                  {activeSubscription ? (
+                    <span
+                      data-testid="active-subscription-badge"
+                      className="text-[11px] font-mono font-semibold px-2.5 py-1 rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800"
+                    >
+                      Subscribed · {activeSubscription.securityType}
+                    </span>
+                  ) : (
+                    <span className="text-[11px] font-mono px-2.5 py-1 rounded-md bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                      No Key Issued (401 on protected routes)
+                    </span>
+                  )}
+                </div>
+
+                {activeSubscription ? (
+                  <div className="rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50/50 dark:bg-emerald-950/20 p-3.5 flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 space-y-1">
+                      <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        {activeSubscription.planName}{' '}
+                        <span className="font-normal text-slate-500">· issued at {activeSubscription.issuedAt}</span>
+                      </p>
+                      <p className="text-xs font-mono text-emerald-800 dark:text-emerald-300 break-all">
+                        {activeSubscription.securityType === 'KEY_LESS'
+                          ? 'Keyless open access enabled for this API'
+                          : activeSubscription.credential}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {activeSubscription.credential && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(activeSubscription.credential);
+                            setCopiedKey(true);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200"
+                        >
+                          {copiedKey ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedKey ? 'Copied' : 'Copy Key'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleRevokeSubscription}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-red-200 dark:border-red-900 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Revoke
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {selectedService.plans.map((plan) => (
+                      <div
+                        key={plan.id}
+                        className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 flex flex-col justify-between gap-3"
+                      >
+                        <div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                              {plan.name}
+                            </span>
+                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300">
+                              {plan.securityType}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                            {plan.rateLimitRpm} rpm · {plan.quotaPerDay.toLocaleString()} req/day
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleSubscribePlan(plan)}
+                          className="w-full px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors"
+                        >
+                          Subscribe &amp; Issue {plan.securityType === 'KEY_LESS' ? 'Access' : 'Key'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 space-y-2">
+                  <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <span className={`font-mono text-sm font-semibold shrink-0 ${METHOD_COLOR[selectedRoute.method]}`}>
+                        {selectedRoute.method}
+                      </span>
+                      <code
+                        title={resolvedGatewayPath}
+                        className="text-xs sm:text-sm font-mono text-slate-900 dark:text-slate-100 truncate"
+                      >
+                        {resolvedGatewayPath}
+                      </code>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleExecuteRequest}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 text-white hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      Send Request
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {selectedRoute.summary} · Rate limit {selectedService.rateLimitRpm} rpm · Converter:{' '}
+                    {selectedService.converterMode.replaceAll('_', ' ')}
+                  </p>
+                </div>
+
+                <div className="p-6 space-y-5">
+                  {/* Auth Header */}
+                  {(selectedService.oauthRequired || selectedRoute.requiresAuth) && (
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label
+                          htmlFor="docs-bearer-token"
+                          className="text-xs font-medium text-slate-700 dark:text-slate-300 flex items-center gap-1.5"
+                        >
+                          <Shield className="w-3.5 h-3.5 text-indigo-700 dark:text-indigo-400" />
+                          Client API Key / OAuth2 Bearer Token
+                          {selectedRoute.scopes.length > 0 && (
+                            <span className="font-mono text-slate-400 font-normal">
+                              ({selectedRoute.scopes.join(', ')})
+                            </span>
+                          )}
+                        </label>
+                        {bearerToken && (
+                          <button
+                            type="button"
+                            onClick={() => setBearerToken('')}
+                            className="text-xs text-slate-500 hover:text-red-600 dark:hover:text-red-400"
+                          >
+                            Clear Key (test 401)
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        id="docs-bearer-token"
+                        type="text"
+                        value={bearerToken}
+                        onChange={(e) => setBearerToken(e.target.value)}
+                        placeholder="Subscribe to a Plan above to auto-issue a key, or leave empty to test 401 Unauthorized"
+                        className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  )}
+
+                  {/* Parameters */}
+                  {selectedRoute.params.length > 0 && (
+                    <div className="space-y-2.5">
+                      <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Parameters
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        {selectedRoute.params.map((param) => (
+                          <div key={param.name}>
+                            <label
+                              htmlFor={`param-${param.name}`}
+                              className="block text-xs text-slate-600 dark:text-slate-400 mb-1"
+                            >
+                              <span className="font-mono text-slate-900 dark:text-slate-100">{param.name}</span>
+                              {' · '}
+                              {param.in}
+                              {param.required ? ' · required' : ''}
+                            </label>
+                            <input
+                              id={`param-${param.name}`}
+                              type="text"
+                              value={paramValues[param.name] || ''}
+                              onChange={(e) =>
+                                setParamValues((prev) => ({
+                                  ...prev,
+                                  [param.name]: e.target.value,
+                                }))
+                              }
+                              className="w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Request Body */}
+                  {['POST', 'PUT', 'PATCH'].includes(selectedRoute.method) && (
+                    <div>
+                      <label
+                        htmlFor="docs-request-body"
+                        className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        Request Body (application/json)
+                      </label>
+                      <textarea
+                        id="docs-request-body"
+                        rows={5}
+                        value={bodyDraft}
+                        onChange={(e) => setBodyDraft(e.target.value)}
+                        className="w-full p-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  )}
+
+                  {/* Execution Trace Response */}
+                  {trace && (
+                    <div
+                      data-testid="docs-execution-trace"
+                      className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden"
+                    >
+                      <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums">
+                        <span
+                          className={`font-semibold ${
+                            trace.status < 300
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : trace.status === 429
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : 'text-red-600 dark:text-red-400'
+                          }`}
+                        >
+                          HTTP {trace.status} {trace.statusText}
+                        </span>
+                        <span className="text-slate-500 dark:text-slate-400">
+                          {trace.latencyMs}ms · Node: {trace.selectedNode} · Quota:{' '}
+                          {trace.rateLimitRemaining}/{trace.rateLimitTotal}
+                        </span>
+                      </div>
+
+                      <div className="px-4 py-2.5 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-[11px] font-mono text-slate-600 dark:text-slate-400 flex flex-wrap gap-x-4 gap-y-1">
+                        <span>PQC: {trace.pqcHandshake}</span>
+                        <span>Mesh: {trace.mtlsIdentity}</span>
+                        <span>Content-Type: {trace.responseContentType}</span>
+                      </div>
+
+                      <pre className="p-4 text-xs font-mono bg-slate-950 text-slate-100 overflow-x-auto max-h-64">
+                        {trace.responseBody}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Auto-Generated Client Snippets */}
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                <div className="px-6 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Terminal className="w-4 h-4 text-slate-500" />
+                    <div className="flex items-center gap-1 p-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg">
+                      {(['curl', 'typescript', 'rust'] as const).map((lang) => (
+                        <button
+                          key={lang}
+                          type="button"
+                          onClick={() => {
+                            setSnippetLang(lang);
+                            setCopiedSnippet(false);
+                          }}
+                          className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
+                            snippetLang === lang
+                              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                              : 'text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          {lang === 'curl' ? 'cURL' : lang === 'typescript' ? 'TypeScript' : 'Rust'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(codeSnippet);
+                      setCopiedSnippet(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                  >
+                    {copiedSnippet ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedSnippet ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                <pre className="p-5 text-xs font-mono bg-slate-950 text-slate-100 overflow-x-auto leading-relaxed">
+                  {codeSnippet}
+                </pre>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {selectedService && tenant && (
+        <IntegrationMarkdownModal
+          open={mdModalOpen}
+          onClose={() => setMdModalOpen(false)}
+          api={selectedService}
+          tenant={tenant}
+          allTenantServices={tenantServices}
+        />
+      )}
+    </div>
+  );
+};
