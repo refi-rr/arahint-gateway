@@ -6,9 +6,10 @@ RUN npm ci || npm install
 COPY . .
 RUN npm run build
 
-# Stage 2: Serve Frontend Container strictly on Port 8130
-FROM nginx:1.27-alpine AS runtime
-COPY docker/nginx.fe.conf /etc/nginx/conf.d/default.conf
-COPY --from=builder /app/dist /usr/share/nginx/html
+# Stage 2: Serve Frontend Container as non-root user strictly on Port 8130
+FROM nginxinc/nginx-unprivileged:1.27-alpine AS runtime
+COPY --chown=nginx:nginx docker/nginx.fe.conf /etc/nginx/conf.d/default.conf
+COPY --from=builder --chown=nginx:nginx /app/dist /usr/share/nginx/html
 EXPOSE 8130
+USER nginx
 CMD ["nginx", "-g", "daemon off;"]
