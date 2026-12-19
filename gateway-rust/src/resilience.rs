@@ -104,17 +104,25 @@ pub struct BoundedAuditLogger {
 }
 
 impl BoundedAuditLogger {
-    pub fn spawn(capacity: usize) -> Self {
-        let (tx, mut rx) = mpsc::channel::<AccessLogRecord>(capacity.max(256));
+    pub fn new_channel(capacity: usize) -> (Self, mpsc::Receiver<AccessLogRecord>) {
+        let (tx, rx) = mpsc::channel::<AccessLogRecord>(capacity.max(256));
         let dropped = Arc::new(AtomicU64::new(0));
-        tokio::spawn(async move {
-            while let Some(rec) = rx.recv().await {
-                if let Ok(line) = serde_json::to_string(&rec) {
-                    info!(target: "aegis_access_log", "{}", line);
-                }
+        (Self { tx, dropped }, rx)
+    }
+
+    pub async fn drain_loop(mut rx: mpsc::Receiver<AccessLogRecord>) {
+        while let Some(rec) = rx.recv().await {
+            if let Ok(line) = serde_json::to_string(&rec) {
+                info!(target: "aegis_access_log", "{}", line);
             }
-        });
-        Self { tx, dropped }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn spawn(capacity: usize) -> Self {
+        let (logger, rx) = Self::new_channel(capacity);
+        tokio::spawn(Self::drain_loop(rx));
+        logger
     }
 
     pub fn enqueue(&self, mut record: AccessLogRecord, scrub_enabled: bool) {

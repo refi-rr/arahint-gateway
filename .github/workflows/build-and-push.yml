@@ -456,7 +456,10 @@ jobs:
 
             ADMIN_PORT="${AEGIS_ADMIN_HOST_PORT:-8132}"
             echo ">> Checking local admin probe / metrics on 127.0.0.1:${ADMIN_PORT}..."
+            curl -sS -o /dev/null -w "localhost:${ADMIN_PORT}/livez -> HTTP %{http_code}\n" --max-time 5 "http://127.0.0.1:${ADMIN_PORT}/livez" || true
             curl -sS -o /dev/null -w "localhost:${ADMIN_PORT}/metrics -> HTTP %{http_code}\n" --max-time 5 "http://127.0.0.1:${ADMIN_PORT}/metrics" || true
+            echo ">> Recent aegisgate-gateway logs:"
+            docker logs --tail=20 aegisgate-gateway || true
             docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" | grep aegisgate || true
             docker image prune -f
 

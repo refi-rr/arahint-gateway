@@ -277,7 +277,7 @@ impl JwtVerifier {
             issuer,
             audience,
             hs256_secret,
-            jwks_cache: Arc::new(RwLock::new((None, Instant::now() - Duration::from_secs(600)))),
+            jwks_cache: Arc::new(RwLock::new((None, Instant::now()))),
             http_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(4))
                 .build()

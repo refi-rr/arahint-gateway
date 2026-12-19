@@ -307,6 +307,21 @@ impl ProxyHttp for AegisGatewayProxy {
             return Ok(true);
         }
 
+        // Built-in Gateway Health Endpoint on Data Plane (:8131)
+        if normalized == "/healthz" && (ctx.method == "GET" || ctx.method == "HEAD") {
+            let body = r#"{"service":"aegisgate-proxy","status":"ok","pqc_kex":"X25519MLKEM768"}"#;
+            let mut resp = ResponseHeader::build(200, None)?;
+            resp.insert_header("Content-Type", "application/json; charset=utf-8")?;
+            resp.insert_header("Cache-Control", "no-store")?;
+            resp.insert_header("X-Request-Id", ctx.trace_id.as_str())?;
+            resp.insert_header("Content-Length", body.len().to_string())?;
+            session.write_response_header(Box::new(resp), ctx.method == "HEAD").await?;
+            if ctx.method != "HEAD" {
+                session.write_response_body(Some(Bytes::from_static(body.as_bytes())), true).await?;
+            }
+            return Ok(true);
+        }
+
         // Lockdown internal diagnostic paths on public edge listener
         if matches!(normalized.as_str(), "/metrics" | "/debug" | "/swagger" | "/openapi.json") {
             return self
@@ -323,6 +338,19 @@ impl ProxyHttp for AegisGatewayProxy {
         }
 
         let Some(route) = self.match_route(&normalized) else {
+            if normalized == "/" && (ctx.method == "GET" || ctx.method == "HEAD") {
+                let body = r#"{"service":"aegisgate-proxy","status":"ok","pqc_kex":"X25519MLKEM768"}"#;
+                let mut resp = ResponseHeader::build(200, None)?;
+                resp.insert_header("Content-Type", "application/json; charset=utf-8")?;
+                resp.insert_header("Cache-Control", "no-store")?;
+                resp.insert_header("X-Request-Id", ctx.trace_id.as_str())?;
+                resp.insert_header("Content-Length", body.len().to_string())?;
+                session.write_response_header(Box::new(resp), ctx.method == "HEAD").await?;
+                if ctx.method != "HEAD" {
+                    session.write_response_body(Some(Bytes::from_static(body.as_bytes())), true).await?;
+                }
+                return Ok(true);
+            }
             return self
                 .send_problem(
                     session,

@@ -18,6 +18,12 @@ services:
       # - ./gateway.yaml:/etc/aegisgate/gateway.yaml:ro,Z
     security_opt:
       - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8131"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
     networks:
       - aegisgate-net
       - proxy-net
