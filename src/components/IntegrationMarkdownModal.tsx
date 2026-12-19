@@ -12,6 +12,7 @@ interface IntegrationMarkdownModalProps {
   api: GatewayService;
   tenant: Tenant;
   allTenantServices?: GatewayService[];
+  gatewayBaseUrl?: string;
 }
 
 export const IntegrationMarkdownModal: React.FC<IntegrationMarkdownModalProps> = ({
@@ -20,6 +21,7 @@ export const IntegrationMarkdownModal: React.FC<IntegrationMarkdownModalProps> =
   api,
   tenant,
   allTenantServices = [],
+  gatewayBaseUrl = 'https://api-gateway.arahint.id',
 }) => {
   const [scopeMode, setScopeMode] = useState<'single' | 'all'>('single');
   const [copied, setCopied] = useState(false);
@@ -29,8 +31,9 @@ export const IntegrationMarkdownModal: React.FC<IntegrationMarkdownModalProps> =
       generateIntegrationMarkdown(api, tenant, {
         includeAllTenantApis: scopeMode === 'all',
         allTenantServices,
+        gatewayBaseHost: gatewayBaseUrl,
       }),
-    [api, tenant, scopeMode, allTenantServices]
+    [api, tenant, scopeMode, allTenantServices, gatewayBaseUrl]
   );
 
   if (!open) return null;

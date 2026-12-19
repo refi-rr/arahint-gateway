@@ -140,6 +140,7 @@ export interface SanitizedServicePatch {
   name?: string;
   version?: string;
   description?: string;
+  contextPath?: string;
   status?: 'active' | 'paused' | 'deprecated';
   upstreamBaseUrl?: string;
   upstreamPool?: string[];
@@ -162,6 +163,12 @@ export function sanitizeServicePatch(body: Record<string, unknown>): SanitizedSe
   }
   if (typeof body.description === 'string') {
     patch.description = body.description.trim().slice(0, 600);
+  }
+  if (typeof body.contextPath === 'string' && body.contextPath.trim()) {
+    const cleaned = body.contextPath.trim().replace(/\/+/g, '/').replace(/\/+$/, '');
+    if (cleaned.startsWith('/') && cleaned.length <= 160 && /^\/[a-zA-Z0-9/_-]+$/.test(cleaned)) {
+      patch.contextPath = cleaned;
+    }
   }
   if (body.status === 'active' || body.status === 'paused' || body.status === 'deprecated') {
     patch.status = body.status;

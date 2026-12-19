@@ -87,7 +87,7 @@ export function generateIntegrationMarkdown(
   tenant: Tenant,
   options: IntegrationMarkdownOptions = {}
 ): string {
-  const gatewayHost = (options.gatewayBaseHost || 'https://gateway.aegisgate.internal:8443').replace(
+  const gatewayHost = (options.gatewayBaseHost || 'https://api-gateway.arahint.id').replace(
     /\/+$/,
     ''
   );

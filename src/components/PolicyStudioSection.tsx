@@ -53,6 +53,7 @@ interface PolicyStudioSectionProps {
   api: GatewayService;
   tenant?: Tenant;
   allTenantServices?: GatewayService[];
+  gatewayBaseUrl?: string;
   readOnly?: boolean;
   autoShowFlowDiagram?: boolean;
   onDismissAutoFlowDiagram?: () => void;
@@ -95,6 +96,7 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
   api,
   tenant,
   allTenantServices,
+  gatewayBaseUrl,
   readOnly = false,
   autoShowFlowDiagram = false,
   onDismissAutoFlowDiagram,
@@ -2140,6 +2142,7 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
           api={api}
           tenant={tenant}
           allTenantServices={allTenantServices}
+          gatewayBaseUrl={gatewayBaseUrl}
         />
       )}
     </div>

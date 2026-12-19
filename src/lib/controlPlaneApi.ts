@@ -20,6 +20,7 @@ export interface SystemModeInfo {
   postgresHint?: string;
   redisConnected: boolean;
   environment: string;
+  gatewayPublicUrl: string;
 }
 
 export interface ControlPlaneWorkspacePayload {
@@ -145,6 +146,10 @@ export async function getSystemMode(): Promise<SystemModeInfo> {
         typeof data.postgresHint === 'string' && data.postgresHint ? data.postgresHint : undefined,
       redisConnected: Boolean(data.redisConnected),
       environment: typeof data.environment === 'string' && data.environment ? data.environment : 'prod',
+      gatewayPublicUrl:
+        typeof data.gatewayPublicUrl === 'string' && /^https?:\/\//i.test(data.gatewayPublicUrl)
+          ? data.gatewayPublicUrl.replace(/\/+$/, '')
+          : 'https://api-gateway.arahint.id',
     };
   } catch {
     return {
@@ -153,6 +158,7 @@ export async function getSystemMode(): Promise<SystemModeInfo> {
       postgresConnected: false,
       redisConnected: false,
       environment: 'prod',
+      gatewayPublicUrl: 'https://api-gateway.arahint.id',
     };
   }
 }
@@ -280,6 +286,7 @@ export async function pgUpdateService(
       | 'name'
       | 'version'
       | 'description'
+      | 'contextPath'
       | 'status'
       | 'upstreamBaseUrl'
       | 'loadBalancerAlgo'

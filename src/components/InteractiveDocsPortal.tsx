@@ -23,6 +23,7 @@ interface InteractiveDocsPortalProps {
   tenants: Tenant[];
   activeTenantId: string;
   services: GatewayService[];
+  gatewayBaseUrl?: string;
   initialServiceId?: string | null;
   onSelectTenant: (tenantId: string) => void;
   onRecordLog?: (entry: GatewayLogEntry) => void;
@@ -41,6 +42,7 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
   tenants,
   activeTenantId,
   services,
+  gatewayBaseUrl,
   initialServiceId,
   onSelectTenant,
   onRecordLog,
@@ -166,16 +168,18 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
     return queryParams.length > 0 ? `${path}?${queryParams.join('&')}` : path;
   }, [selectedRoute, paramValues]);
 
+  const effectiveGatewayBase = (gatewayBaseUrl || 'https://api-gateway.arahint.id').replace(/\/+$/, '');
+
   const codeSnippet = useMemo(() => {
     if (!selectedRoute) return '';
     return generateCodeSnippet(
       snippetLang,
-      'https://gateway.aegisgate.internal:8443',
+      effectiveGatewayBase,
       { ...selectedRoute, gatewayPath: resolvedGatewayPath },
       bearerToken,
       bodyDraft
     );
-  }, [snippetLang, selectedRoute, resolvedGatewayPath, bearerToken, bodyDraft]);
+  }, [snippetLang, effectiveGatewayBase, selectedRoute, resolvedGatewayPath, bearerToken, bodyDraft]);
 
   const handleExecuteRequest = () => {
     if (!selectedService || !selectedRoute || !tenant) return;
@@ -382,7 +386,7 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
               <>
                 {' '}· Base URL:{' '}
                 <code className="font-mono text-slate-700 dark:text-slate-300 break-all">
-                  https://gateway.aegisgate.internal:8443/t/{tenant.slug}
+                  {effectiveGatewayBase}/t/{tenant.slug}
                 </code>
               </>
             ) : null}
@@ -807,6 +811,7 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
           api={selectedService}
           tenant={tenant}
           allTenantServices={tenantServices}
+          gatewayBaseUrl={gatewayBaseUrl}
         />
       )}
     </div>

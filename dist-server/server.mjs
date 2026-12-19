@@ -114,6 +114,12 @@ function sanitizeServicePatch(body) {
   if (typeof body.description === "string") {
     patch.description = body.description.trim().slice(0, 600);
   }
+  if (typeof body.contextPath === "string" && body.contextPath.trim()) {
+    const cleaned = body.contextPath.trim().replace(/\/+/g, "/").replace(/\/+$/, "");
+    if (cleaned.startsWith("/") && cleaned.length <= 160 && /^\/[a-zA-Z0-9/_-]+$/.test(cleaned)) {
+      patch.contextPath = cleaned;
+    }
+  }
   if (body.status === "active" || body.status === "paused" || body.status === "deprecated") {
     patch.status = body.status;
   }
@@ -250,6 +256,10 @@ var databaseUrl = stripOuterQuotes(process.env.DATABASE_URL || "");
 var redisUrl = stripOuterQuotes(process.env.REDIS_URL || "");
 var rawEnv = stripOuterQuotes(process.env.AEGIS_ENV || "prod").toLowerCase();
 var defaultEnv = rawEnv === "staging" || rawEnv === "dev" ? rawEnv : "prod";
+var rawGatewayPublicUrl = stripOuterQuotes(
+  process.env.GATEWAY_PUBLIC_URL || "https://api-gateway.arahint.id"
+).replace(/\/+$/, "");
+var gatewayPublicUrl = /^https?:\/\//i.test(rawGatewayPublicUrl) ? rawGatewayPublicUrl : "https://api-gateway.arahint.id";
 var hasPostgresConfig = databaseUrl.length > 0 && /^postgres(ql)?:\/\//i.test(databaseUrl);
 var pgPool = null;
 var pgReady = false;
@@ -700,7 +710,8 @@ async function startServer() {
       postgresErrorCode: !pgLive && hasPostgresConfig ? lastPgError?.code || "UNREACHABLE" : void 0,
       postgresHint: !pgLive && hasPostgresConfig ? lastPgError?.hint : void 0,
       redisConnected: redisReady,
-      environment: defaultEnv
+      environment: defaultEnv,
+      gatewayPublicUrl
     });
   });
   app.get("/api/health", async (_req, res) => {
@@ -1026,6 +1037,7 @@ async function startServer() {
     if (patch.name !== void 0) add("name", patch.name);
     if (patch.version !== void 0) add("version", patch.version);
     if (patch.description !== void 0) add("description", patch.description);
+    if (patch.contextPath !== void 0) add("context_path", patch.contextPath);
     if (patch.status !== void 0) add("status", patch.status);
     if (patch.upstreamBaseUrl !== void 0) add("upstream_base_url", patch.upstreamBaseUrl);
     if (patch.upstreamPool !== void 0) add("upstream_pool_json", JSON.stringify(patch.upstreamPool), "::jsonb");

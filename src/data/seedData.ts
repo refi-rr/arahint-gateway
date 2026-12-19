@@ -36,7 +36,7 @@ export function createDefaultGraviteeApiFields(
     virtualHostMode: false,
     virtualHosts: [
       {
-        host: `${tenantSlug}.api.aegisgate.io`,
+        host: 'api-gateway.arahint.id',
         path: `/${serviceSlug}`,
         overrideEntrypoint: true,
       },

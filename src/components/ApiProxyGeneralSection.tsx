@@ -1,9 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  Copy,
   Pencil,
   Plus,
   Rocket,
+  Save,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -21,6 +23,8 @@ type ProxySubTab = 'entrypoints' | 'hardening' | 'cors' | 'deployments' | 'respo
 
 interface ApiProxyGeneralSectionProps {
   api: GatewayService;
+  gatewayBaseUrl?: string;
+  onUpdateGatewayBaseUrl?: (nextUrl: string) => void;
   actorEmail?: string;
   readOnly?: boolean;
   onUpdateApi: (apiId: string, updater: (curr: GatewayService) => GatewayService, auditSummary?: string) => void;
@@ -31,6 +35,8 @@ const ALL_METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
 
 export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
   api,
+  gatewayBaseUrl = 'https://api-gateway.arahint.id',
+  onUpdateGatewayBaseUrl,
   actorEmail,
   readOnly = false,
   onUpdateApi,
@@ -38,6 +44,11 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<ProxySubTab>('entrypoints');
   const [editingEntrypointId, setEditingEntrypointId] = useState<string | null>(null);
+  const [gatewayBaseDraft, setGatewayBaseDraft] = useState(gatewayBaseUrl);
+  const [contextPathDraft, setContextPathDraft] = useState(api.contextPath);
+  const [upstreamDraft, setUpstreamDraft] = useState(api.upstreamBaseUrl);
+  const [routingError, setRoutingError] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [newVhostHost, setNewVhostHost] = useState('');
   const [newVhostPath, setNewVhostPath] = useState(`/${api.slug}`);
   const [newTag, setNewTag] = useState('');
@@ -47,6 +58,87 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
   );
   const [newTemplateKey, setNewTemplateKey] = useState('');
   const [deployFeedback, setDeployFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    setGatewayBaseDraft(gatewayBaseUrl);
+  }, [gatewayBaseUrl]);
+
+  useEffect(() => {
+    setContextPathDraft(api.contextPath);
+    setUpstreamDraft(api.upstreamBaseUrl);
+    setRoutingError(null);
+  }, [api.id, api.contextPath, api.upstreamBaseUrl]);
+
+  const effectiveGatewayBase = (gatewayBaseUrl || 'https://api-gateway.arahint.id').replace(/\/+$/, '');
+
+  const handleCopyValue = (key: string, value: string) => {
+    void navigator.clipboard?.writeText(value);
+    setCopiedKey(key);
+    window.setTimeout(() => {
+      setCopiedKey((curr) => (curr === key ? null : curr));
+    }, 1800);
+  };
+
+  const handleSaveRouting = () => {
+    if (readOnly) return;
+    setRoutingError(null);
+    const cleanedBase = gatewayBaseDraft.trim().replace(/\/+$/, '');
+    if (!/^https?:\/\//i.test(cleanedBase)) {
+      setRoutingError('Gateway Base URL must start with https:// or http://');
+      return;
+    }
+    const rawCtx = contextPathDraft.trim();
+    const cleanedCtx = (rawCtx.startsWith('/') ? rawCtx : `/${rawCtx}`)
+      .replace(/\/+/g, '/')
+      .replace(/\/+$/, '');
+    if (!/^\/[a-zA-Z0-9/_-]+$/.test(cleanedCtx)) {
+      setRoutingError('Context path may only contain letters, numbers, "/", "-", and "_".');
+      return;
+    }
+    const cleanedUpstream = upstreamDraft.trim().replace(/\/+$/, '');
+    if (!/^https?:\/\//i.test(cleanedUpstream)) {
+      setRoutingError('Backend Upstream URL must start with http:// or https:// (e.g. http://onemarket-api:8080).');
+      return;
+    }
+
+    if (cleanedBase !== effectiveGatewayBase && onUpdateGatewayBaseUrl) {
+      onUpdateGatewayBaseUrl(cleanedBase);
+    }
+
+    const hostAndPort = cleanedUpstream.replace(/^https?:\/\//i, '').split('/')[0] || 'localhost:8080';
+    const lastColon = hostAndPort.lastIndexOf(':');
+    const host = lastColon > 0 ? hostAndPort.slice(0, lastColon) : hostAndPort;
+    const port =
+      lastColon > 0
+        ? Number(hostAndPort.slice(lastColon + 1)) || (cleanedUpstream.startsWith('https://') ? 443 : 80)
+        : cleanedUpstream.startsWith('https://')
+          ? 443
+          : 80;
+
+    onUpdateApi(
+      api.id,
+      (curr) => ({
+        ...curr,
+        contextPath: cleanedCtx,
+        upstreamBaseUrl: cleanedUpstream,
+        upstreamNodes: curr.upstreamNodes.length > 0
+          ? curr.upstreamNodes.map((n, idx) => (idx === 0 ? { ...n, host, port } : n))
+          : [
+              {
+                id: `${curr.id}_node_1`,
+                host,
+                port,
+                weight: 1,
+                activeConnections: 0,
+                healthy: true,
+                region: 'primary',
+                spiffeId: `spiffe://aegisgate.mesh/sa/${curr.slug}`,
+              },
+            ],
+      }),
+      `Updated routing for ${api.name}: ${cleanedBase}${cleanedCtx} → ${cleanedUpstream}`
+    );
+  };
 
   const selectedTemplate: ResponseTemplateConfig | undefined =
     api.responseTemplates.find((t) => t.id === selectedTemplateId) || api.responseTemplates[0];
@@ -245,50 +337,142 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
             </div>
 
             {!api.virtualHostMode ? (
-              <div className="space-y-2">
-                <label
-                  htmlFor="api-context-path"
-                  className="block text-sm font-medium text-slate-900 dark:text-slate-100"
-                >
-                  Context path
-                </label>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  The URL location of your API. So if your URL is{' '}
-                  <strong className="font-mono text-slate-800 dark:text-slate-200">
-                    [https://api.aegisgate.io{api.contextPath}]
-                  </strong>
-                  , then{' '}
-                  <strong className="font-mono text-slate-800 dark:text-slate-200">
-                    [{api.contextPath}]
-                  </strong>{' '}
-                  is the context path.
-                </p>
-                <div className="flex flex-col sm:flex-row sm:items-stretch rounded-lg border border-slate-300 dark:border-slate-700 overflow-hidden bg-white dark:bg-slate-950 focus-within:ring-2 focus-within:ring-indigo-600">
-                  <span className="px-3.5 py-2 sm:py-2.5 text-xs sm:text-sm font-mono text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-900 border-b sm:border-b-0 sm:border-r border-slate-300 dark:border-slate-700 whitespace-nowrap select-none">
-                    https://api.aegisgate.io
-                  </span>
-                  <div className="flex-1 flex items-center min-w-0">
-                    <input
-                      id="api-context-path"
-                      type="text"
-                      disabled={readOnly}
-                      value={api.contextPath}
-                      onChange={(e) =>
-                        !readOnly &&
-                        onUpdateApi(api.id, (curr) => ({
-                          ...curr,
-                          contextPath: e.target.value.startsWith('/')
-                            ? e.target.value
-                            : `/${e.target.value}`,
-                        }))
-                      }
-                      className="flex-1 min-w-0 px-3.5 py-2.5 text-sm font-mono bg-transparent text-slate-900 dark:text-slate-100 focus:outline-none disabled:opacity-60"
-                    />
-                    <span className="px-3 flex items-center text-red-500 text-sm shrink-0" aria-hidden="true">
-                      *
+              <div className="space-y-5">
+                {/* Editable Public Gateway Base URL (DNS) */}
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="gateway-base-url"
+                      className="block text-sm font-medium text-slate-900 dark:text-slate-100"
+                    >
+                      Gateway Base URL (<code className="font-mono text-xs text-indigo-700 dark:text-indigo-400">GATEWAY_BASE_URL</code>)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyValue('base', effectiveGatewayBase)}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-400 hover:underline"
+                    >
+                      {copiedKey === 'base' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {copiedKey === 'base' ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Public DNS of your Rust Pingora API Gateway (set default in server <code className="font-mono">.env</code> via <code className="font-mono">GATEWAY_PUBLIC_URL</code>, or override here for docs &amp; <code className="font-mono">.md</code> export).
+                  </p>
+                  <input
+                    id="gateway-base-url"
+                    type="text"
+                    disabled={readOnly}
+                    value={gatewayBaseDraft}
+                    onChange={(e) => setGatewayBaseDraft(e.target.value)}
+                    placeholder="https://api-gateway.arahint.id"
+                    className="w-full px-3.5 py-2.5 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-600 disabled:opacity-60"
+                  />
+                </div>
+
+                {/* Context Path */}
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="api-context-path"
+                      className="block text-sm font-medium text-slate-900 dark:text-slate-100"
+                    >
+                      Context path (<code className="font-mono text-xs text-indigo-700 dark:text-indigo-400">GATEWAY_API_CONTEXT_PATH</code>)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyValue('ctx', contextPathDraft)}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-400 hover:underline"
+                    >
+                      {copiedKey === 'ctx' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {copiedKey === 'ctx' ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    The URL location of your API. So if your URL is{' '}
+                    <strong className="font-mono text-slate-800 dark:text-slate-200 break-all">
+                      {effectiveGatewayBase}
+                      {contextPathDraft}
+                    </strong>
+                    , then{' '}
+                    <strong className="font-mono text-slate-800 dark:text-slate-200 break-all">
+                      {contextPathDraft}
+                    </strong>{' '}
+                    is the context path.
+                  </p>
+                  <div className="flex flex-col sm:flex-row sm:items-stretch rounded-lg border border-slate-300 dark:border-slate-700 overflow-hidden bg-white dark:bg-slate-950 focus-within:ring-2 focus-within:ring-indigo-600">
+                    <span className="px-3.5 py-2 sm:py-2.5 text-xs sm:text-sm font-mono text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-900 border-b sm:border-b-0 sm:border-r border-slate-300 dark:border-slate-700 whitespace-nowrap select-none">
+                      {gatewayBaseDraft.trim().replace(/\/+$/, '') || effectiveGatewayBase}
                     </span>
+                    <div className="flex-1 flex items-center min-w-0">
+                      <input
+                        id="api-context-path"
+                        type="text"
+                        disabled={readOnly}
+                        value={contextPathDraft}
+                        onChange={(e) => setContextPathDraft(e.target.value)}
+                        className="flex-1 min-w-0 px-3.5 py-2.5 text-sm font-mono bg-transparent text-slate-900 dark:text-slate-100 focus:outline-none disabled:opacity-60"
+                      />
+                      <span className="px-3 flex items-center text-red-500 text-sm shrink-0" aria-hidden="true">
+                        *
+                      </span>
+                    </div>
                   </div>
                 </div>
+
+                {/* Editable Backend Upstream Base URL */}
+                <div className="space-y-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="api-upstream-url"
+                      className="block text-sm font-medium text-slate-900 dark:text-slate-100"
+                    >
+                      Backend Upstream URL (<code className="font-mono text-xs text-indigo-700 dark:text-indigo-400">BACKEND_UPSTREAM_URL</code>)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyValue('upstream', upstreamDraft)}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-400 hover:underline"
+                    >
+                      {copiedKey === 'upstream' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {copiedKey === 'upstream' ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Real internal origin of the tenant&apos;s backend service (for example <code className="font-mono">http://onemarket-api:8080</code> on the same Docker network, or <code className="font-mono">http://host.docker.internal:&lt;port&gt;</code> on the host). Do not point this to the old public gateway to avoid proxy loops.
+                  </p>
+                  <input
+                    id="api-upstream-url"
+                    type="text"
+                    disabled={readOnly}
+                    value={upstreamDraft}
+                    onChange={(e) => setUpstreamDraft(e.target.value)}
+                    placeholder="http://onemarket-api:8080"
+                    className="w-full px-3.5 py-2.5 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-600 disabled:opacity-60"
+                  />
+                </div>
+
+                {routingError && (
+                  <p role="alert" className="text-xs font-medium text-red-600 dark:text-red-400">
+                    {routingError}
+                  </p>
+                )}
+
+                {!readOnly && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 break-all">
+                      Route preview: {gatewayBaseDraft.trim().replace(/\/+$/, '') || effectiveGatewayBase}{contextPathDraft} → {upstreamDraft}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleSaveRouting}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors whitespace-nowrap"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      Save Routing
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="space-y-4">

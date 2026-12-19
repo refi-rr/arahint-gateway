@@ -171,6 +171,15 @@ function GatewayWorkspace() {
   const [role, setRole] = useState<UserRole>('readonly');
   const [storageMode, setStorageMode] = useState<StorageMode>('firestore');
   const [redisConnected, setRedisConnected] = useState(false);
+  const [gatewayBaseUrl, setGatewayBaseUrl] = useState<string>(() => {
+    try {
+      const saved = window.localStorage.getItem('aegisgate_gateway_public_url');
+      if (saved && /^https?:\/\//i.test(saved)) return saved.replace(/\/+$/, '');
+    } catch {
+      // ignore storage errors
+    }
+    return 'https://api-gateway.arahint.id';
+  });
 
   // Core Gateway state (zero dummy data — hydrated strictly from Firestore)
   const [tenants, setTenants] = useState<Tenant[]>([]);
@@ -232,6 +241,17 @@ function GatewayWorkspace() {
         const modeInfo = await getSystemMode();
         setStorageMode(modeInfo.mode);
         setRedisConnected(modeInfo.redisConnected);
+        if (modeInfo.gatewayPublicUrl) {
+          setGatewayBaseUrl((prev) => {
+            try {
+              const saved = window.localStorage.getItem('aegisgate_gateway_public_url');
+              if (saved && /^https?:\/\//i.test(saved)) return saved.replace(/\/+$/, '');
+            } catch {
+              // ignore storage errors
+            }
+            return modeInfo.gatewayPublicUrl || prev;
+          });
+        }
 
         if (modeInfo.mode === 'postgres') {
           const pgData = await fetchPostgresWorkspace(user);
@@ -391,6 +411,7 @@ function GatewayWorkspace() {
         name: updatedTarget.name,
         version: updatedTarget.version,
         description: updatedTarget.description,
+        contextPath: updatedTarget.contextPath,
         status: updatedTarget.status,
         upstreamBaseUrl: updatedTarget.upstreamBaseUrl,
         loadBalancerAlgo: updatedTarget.loadBalancerAlgo,
@@ -406,7 +427,7 @@ function GatewayWorkspace() {
           flashError(extractControlPlaneError(err, `Failed to update "${updatedTarget?.name || 'API'}" in PostgreSQL`))
         );
       } else {
-        const { upstreamBaseUrl: _omit, ...fsPatch } = patch;
+        const { upstreamBaseUrl: _omitUrl, contextPath: _omitCtx, ...fsPatch } = patch;
         void updateServicePolicyInFirestore(apiId, fsPatch).catch((err) =>
           console.warn('Service update sync warning:', err)
         );
@@ -1595,6 +1616,16 @@ function GatewayWorkspace() {
                         {apiSubSection === 'proxy_general' && (
                           <ApiProxyGeneralSection
                             api={activeApi}
+                            gatewayBaseUrl={gatewayBaseUrl}
+                            onUpdateGatewayBaseUrl={(nextUrl) => {
+                              const cleaned = nextUrl.replace(/\/+$/, '');
+                              setGatewayBaseUrl(cleaned);
+                              try {
+                                window.localStorage.setItem('aegisgate_gateway_public_url', cleaned);
+                              } catch {
+                                // ignore storage errors
+                              }
+                            }}
                             actorEmail={currentActor}
                             readOnly={!isAdmin}
                             onUpdateApi={handleUpdateApi}
@@ -1630,6 +1661,7 @@ function GatewayWorkspace() {
                             api={activeApi}
                             tenant={tenants.find((t) => t.id === activeApi.tenantId) || tenants[0]}
                             allTenantServices={services.filter((s) => s.tenantId === activeApi.tenantId)}
+                            gatewayBaseUrl={gatewayBaseUrl}
                             readOnly={!isAdmin}
                             autoShowFlowDiagram={recentlyImportedApiId === activeApi.id}
                             onDismissAutoFlowDiagram={() => setRecentlyImportedApiId(null)}
@@ -1657,6 +1689,7 @@ function GatewayWorkspace() {
                             tenants={tenants}
                             activeTenantId={activeApi.tenantId}
                             services={services}
+                            gatewayBaseUrl={gatewayBaseUrl}
                             initialServiceId={activeApi.id}
                             onSelectTenant={setActiveTenantId}
                             onRecordLog={handleRecordLog}
@@ -1740,6 +1773,7 @@ function GatewayWorkspace() {
                         tenants={tenants}
                         activeTenantId={activeTenantId}
                         services={services}
+                        gatewayBaseUrl={gatewayBaseUrl}
                         initialServiceId={docsFocusServiceId}
                         onSelectTenant={setActiveTenantId}
                         onRecordLog={handleRecordLog}

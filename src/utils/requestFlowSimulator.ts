@@ -102,7 +102,7 @@ export function buildRequestFlowSimulation(
       : 'JWT / Plan Check';
 
   const requestHeaders: Record<string, string> = {
-    Host: 'gateway.aegisgate.io',
+    Host: 'api-gateway.arahint.id',
     'Content-Type': 'application/json',
     Accept: hasXmlConverter ? 'application/xml' : 'application/json',
     'X-Request-Id': traceId,

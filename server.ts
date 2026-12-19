@@ -49,6 +49,12 @@ const redisUrl = stripOuterQuotes(process.env.REDIS_URL || '');
 const rawEnv = stripOuterQuotes(process.env.AEGIS_ENV || 'prod').toLowerCase();
 const defaultEnv: 'prod' | 'staging' | 'dev' =
   rawEnv === 'staging' || rawEnv === 'dev' ? rawEnv : 'prod';
+const rawGatewayPublicUrl = stripOuterQuotes(
+  process.env.GATEWAY_PUBLIC_URL || 'https://api-gateway.arahint.id'
+).replace(/\/+$/, '');
+const gatewayPublicUrl = /^https?:\/\//i.test(rawGatewayPublicUrl)
+  ? rawGatewayPublicUrl
+  : 'https://api-gateway.arahint.id';
 
 const hasPostgresConfig = databaseUrl.length > 0 && /^postgres(ql)?:\/\//i.test(databaseUrl);
 let pgPool: Pool | null = null;
@@ -545,6 +551,7 @@ async function startServer() {
       postgresHint: !pgLive && hasPostgresConfig ? lastPgError?.hint : undefined,
       redisConnected: redisReady,
       environment: defaultEnv,
+      gatewayPublicUrl,
     });
   });
 
@@ -894,6 +901,7 @@ async function startServer() {
     if (patch.name !== undefined) add('name', patch.name);
     if (patch.version !== undefined) add('version', patch.version);
     if (patch.description !== undefined) add('description', patch.description);
+    if (patch.contextPath !== undefined) add('context_path', patch.contextPath);
     if (patch.status !== undefined) add('status', patch.status);
     if (patch.upstreamBaseUrl !== undefined) add('upstream_base_url', patch.upstreamBaseUrl);
     if (patch.upstreamPool !== undefined) add('upstream_pool_json', JSON.stringify(patch.upstreamPool), '::jsonb');
@@ -1094,8 +1102,18 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir, { index: 'index.html' }));
+    app.use(
+      express.static(distDir, {
+        index: 'index.html',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
+      })
+    );
     app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
