@@ -1602,7 +1602,8 @@ server {
     path: 'docker/Dockerfile.gateway',
     role: 'Multi-stage cargo-chef Rust build into minimal Distroless image (BE Port 8131)',
     language: 'dockerfile',
-    content: `FROM lukemathwalker/cargo-chef:latest-rust-1.83 AS chef
+    content: `FROM lukemathwalker/cargo-chef:latest-rust-1-bookworm AS chef
+RUN apt-get update && apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
 FROM chef AS planner

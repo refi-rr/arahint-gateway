@@ -5,7 +5,9 @@ mod security;
 mod storage;
 
 use arc_swap::ArcSwap;
+use bytes::Bytes;
 use http::{Request, Response, StatusCode};
+use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -105,7 +107,7 @@ fn spawn_admin_and_hot_reload(
                                 let resp = Response::builder()
                                     .status(status)
                                     .header("Content-Type", ctype)
-                                    .body(body)
+                                    .body(Full::new(Bytes::from(body)))
                                     .unwrap();
                                 Ok::<_, hyper::Error>(resp)
                             }

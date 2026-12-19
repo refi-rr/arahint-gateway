@@ -1,5 +1,9 @@
 # Stage 1: Prepare Cargo dependency recipe (built ONLY on GitHub Actions Runner)
-FROM lukemathwalker/cargo-chef:latest-rust-1.83 AS chef
+# Uses Debian Bookworm to match distroless/cc-debian12 glibc while tracking latest Rust 1.x (edition2024+)
+FROM lukemathwalker/cargo-chef:latest-rust-1-bookworm AS chef
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
 FROM chef AS planner

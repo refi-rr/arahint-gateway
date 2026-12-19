@@ -215,10 +215,10 @@ impl AegisGatewayProxy {
         let body = build_rfc9457_body(status, code, title, detail, &ctx.normalized_path, &ctx.trace_id);
         let mut resp = ResponseHeader::build(status, None)?;
         resp.insert_header("Content-Type", "application/problem+json; charset=utf-8")?;
-        resp.insert_header("X-Request-Id", &ctx.trace_id)?;
+        resp.insert_header("X-Request-Id", ctx.trace_id.as_str())?;
         resp.insert_header("Content-Length", body.len().to_string())?;
         for (k, v) in extra_headers {
-            resp.insert_header(*k, v)?;
+            resp.insert_header(*k, v.as_str())?;
         }
         session.write_response_header(Box::new(resp), false).await?;
         session.write_response_body(Some(Bytes::from(body)), true).await?;
@@ -300,7 +300,7 @@ impl ProxyHttp for AegisGatewayProxy {
             let mut resp = ResponseHeader::build(200, None)?;
             resp.insert_header("Content-Type", "application/json; charset=utf-8")?;
             resp.insert_header("Cache-Control", "no-store")?;
-            resp.insert_header("X-Request-Id", &ctx.trace_id)?;
+            resp.insert_header("X-Request-Id", ctx.trace_id.as_str())?;
             resp.insert_header("Content-Length", body.len().to_string())?;
             session.write_response_header(Box::new(resp), false).await?;
             session.write_response_body(Some(Bytes::from(body)), true).await?;
@@ -735,7 +735,7 @@ impl ProxyHttp for AegisGatewayProxy {
                 let mut resp = ResponseHeader::build(200, None)?;
                 resp.insert_header("Content-Type", "application/json; charset=utf-8")?;
                 resp.insert_header("X-Cache", "HIT")?;
-                resp.insert_header("X-Request-Id", &ctx.trace_id)?;
+                resp.insert_header("X-Request-Id", ctx.trace_id.as_str())?;
                 resp.insert_header("Content-Length", cached_body.len().to_string())?;
                 session.write_response_header(Box::new(resp), false).await?;
                 session.write_response_body(Some(Bytes::from(cached_body)), true).await?;
@@ -839,16 +839,16 @@ impl ProxyHttp for AegisGatewayProxy {
                 &ctx.verified_sub,
                 &ctx.trace_id,
             );
-            upstream_request.insert_header("X-Request-Id", &ctx.trace_id)?;
-            upstream_request.insert_header("X-Tenant-Id", &route.tenant_slug)?;
-            upstream_request.insert_header("X-Verified-Sub", &ctx.verified_sub)?;
+            upstream_request.insert_header("X-Request-Id", ctx.trace_id.as_str())?;
+            upstream_request.insert_header("X-Tenant-Id", route.tenant_slug.as_str())?;
+            upstream_request.insert_header("X-Verified-Sub", ctx.verified_sub.as_str())?;
             upstream_request.insert_header("X-Aegis-Internal-Sig", internal_sig)?;
             upstream_request.insert_header("X-Aegis-PQC-KEX", "X25519MLKEM768")?;
             if let Some(attested) = &ctx.attested_platform {
-                upstream_request.insert_header("X-Aegis-App-Attested", attested)?;
+                upstream_request.insert_header("X-Aegis-App-Attested", attested.as_str())?;
             }
             if let Some(spiffe) = &route.mesh_mtls_spiffe {
-                upstream_request.insert_header("X-Forwarded-Client-Cert", spiffe)?;
+                upstream_request.insert_header("X-Forwarded-Client-Cert", spiffe.as_str())?;
             }
             // Safe retry hint logged/propagated for downstream diagnostics
             if is_retry_safe(&ctx.method, upstream_request.headers.contains_key("idempotency-key")) {
@@ -879,8 +879,8 @@ impl ProxyHttp for AegisGatewayProxy {
             }
         }
 
-        upstream_response.insert_header("X-Request-Id", &ctx.trace_id)?;
-        upstream_response.insert_header("X-Aegis-Upstream", &ctx.selected_upstream)?;
+        upstream_response.insert_header("X-Request-Id", ctx.trace_id.as_str())?;
+        upstream_response.insert_header("X-Aegis-Upstream", ctx.selected_upstream.as_str())?;
         upstream_response.insert_header("X-RateLimit-Remaining", ctx.remaining_quota.to_string())?;
         upstream_response.insert_header("X-Aegis-Crypto", "TLSv1.3/X25519MLKEM768")?;
         upstream_response.remove_header("Server");
