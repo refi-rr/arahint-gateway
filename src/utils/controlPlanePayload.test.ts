@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  classifyPgError,
   deriveUpstreamPoolEntry,
   isValidUuid,
   normalizeContextPath,
@@ -8,6 +9,7 @@ import {
   normalizeSlug,
   resolveServerRole,
   sanitizeServicePatch,
+  stripOuterQuotes,
   validateTenantInput,
 } from './controlPlanePayload';
 
@@ -78,3 +80,27 @@ test('normalizePqcProfile and isValidUuid validate edge cases', () => {
   assert.equal(isValidUuid('550e8400-e29b-41d4-a716-446655440000'), true);
   assert.equal(isValidUuid('ten_not_a_uuid'), false);
 });
+
+test('stripOuterQuotes cleans quoted env values and classifyPgError maps common codes without leaking secrets', () => {
+  assert.equal(stripOuterQuotes('  "postgres://u:p@h:5432/db"  '), 'postgres://u:p@h:5432/db');
+  assert.equal(stripOuterQuotes("'redis://host.docker.internal:6379'"), 'redis://host.docker.internal:6379');
+  assert.equal(stripOuterQuotes('postgres://u:p@h/db'), 'postgres://u:p@h/db');
+
+  const refused = classifyPgError({ code: 'ECONNREFUSED', message: 'connect ECONNREFUSED 127.0.0.1:5432' });
+  assert.equal(refused.code, 'ECONNREFUSED');
+  assert.match(refused.hint, /host\.docker\.internal/);
+
+  const auth = classifyPgError({ code: '28P01', message: 'password authentication failed for user "secret_user"' });
+  assert.equal(auth.code, '28P01');
+  assert.equal(auth.hint.includes('secret_user'), false);
+
+  const perm = classifyPgError({ code: '42501', message: 'permission denied for schema public' });
+  assert.equal(perm.code, '42501');
+
+  const hba = classifyPgError({ code: '28000', message: 'no pg_hba.conf entry for host' });
+  assert.equal(hba.code, '28000');
+
+  const ssl = classifyPgError({ message: 'The server does not support SSL connections' });
+  assert.equal(ssl.code, 'SSL_ERROR');
+});
+

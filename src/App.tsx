@@ -264,9 +264,10 @@ function GatewayWorkspace() {
           setBroadcastMessages(pgData.broadcastMessages);
         } else {
           if (modeInfo.postgresConfigured && !modeInfo.postgresConnected) {
-            setErrorNotice(
-              'DATABASE_URL is configured, but PostgreSQL is currently unreachable. Check DATABASE_URL and network access, then refresh.'
-            );
+            const detail = modeInfo.postgresHint
+              ? ` (${modeInfo.postgresErrorCode || 'ERR'}: ${modeInfo.postgresHint})`
+              : ' Check DATABASE_URL and network access, then refresh.';
+            setErrorNotice(`DATABASE_URL is configured, but PostgreSQL is currently unreachable.${detail}`);
           }
           const resolved = await resolveAuthenticatedSession(user);
           setSession(resolved);

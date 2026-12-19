@@ -158,6 +158,76 @@ function resolveServerRole(input) {
   }
   return { role: "readonly", provider: "password", canMutate: false };
 }
+function stripOuterQuotes(raw) {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && (trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+function classifyPgError(err) {
+  const e = err || {};
+  const code = typeof e.code === "string" ? e.code.trim() : "";
+  const msg = typeof e.message === "string" ? e.message.toLowerCase() : "";
+  if (code === "ECONNREFUSED" || msg.includes("econnrefused") || msg.includes("connection refused")) {
+    return {
+      code: "ECONNREFUSED",
+      hint: "Connection refused. Inside Docker use host.docker.internal (not localhost/127.0.0.1), and confirm PostgreSQL listen_addresses accepts container traffic."
+    };
+  }
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN" || msg.includes("enotfound") || msg.includes("getaddrinfo")) {
+    return {
+      code: code || "ENOTFOUND",
+      hint: "PostgreSQL hostname could not be resolved from inside the aegisgate-fe container."
+    };
+  }
+  if (code === "ETIMEDOUT" || msg.includes("timeout") || msg.includes("timed out")) {
+    return {
+      code: "ETIMEDOUT",
+      hint: "Connection timed out. Check host firewall (firewalld/ufw) so the Docker bridge subnet can reach PostgreSQL port 5432."
+    };
+  }
+  if (code === "28P01" || msg.includes("password authentication failed")) {
+    return {
+      code: "28P01",
+      hint: "Password authentication failed. Verify credentials in DATABASE_URL and URL-encode special characters (e.g. @ # : / %)."
+    };
+  }
+  if (code === "28000" || msg.includes("pg_hba.conf")) {
+    return {
+      code: "28000",
+      hint: "Rejected by pg_hba.conf. Allow the Docker network subnet in PostgreSQL pg_hba.conf and reload PostgreSQL."
+    };
+  }
+  if (code === "3D000" || msg.includes("database") && msg.includes("does not exist")) {
+    return {
+      code: "3D000",
+      hint: "Target database in DATABASE_URL does not exist."
+    };
+  }
+  if (code === "42501" || msg.includes("permission denied")) {
+    return {
+      code: "42501",
+      hint: "Insufficient PostgreSQL privilege to initialize tables. Run migrations 001-004 as DB owner or grant privileges to the app role."
+    };
+  }
+  if (msg.includes("ssl") || msg.includes("tls") || msg.includes("certificate")) {
+    return {
+      code: "SSL_ERROR",
+      hint: "TLS/SSL handshake failed. Check the sslmode parameter in DATABASE_URL (e.g. sslmode=disable for local private network, or valid CA cert)."
+    };
+  }
+  if (msg.includes("invalid url") || code === "ERR_INVALID_URL") {
+    return {
+      code: "INVALID_URL",
+      hint: "DATABASE_URL format is invalid. URL-encode special characters in the password and avoid extra quotes."
+    };
+  }
+  return {
+    code: code || "UNKNOWN",
+    hint: 'PostgreSQL could not be reached. Inspect "docker logs aegisgate-fe" on the server for the exact reason.'
+  };
+}
 
 // server.ts
 function loadFirebaseProjectId() {
@@ -176,18 +246,19 @@ function loadFirebaseProjectId() {
 var firebaseProjectId = loadFirebaseProjectId();
 var adminApp = getApps().length ? getApp() : initializeApp(firebaseProjectId ? { projectId: firebaseProjectId } : void 0);
 var adminAuth = getAuth(adminApp);
-var databaseUrl = (process.env.DATABASE_URL || "").trim();
-var redisUrl = (process.env.REDIS_URL || "").trim();
-var rawEnv = (process.env.AEGIS_ENV || "prod").trim().toLowerCase();
+var databaseUrl = stripOuterQuotes(process.env.DATABASE_URL || "");
+var redisUrl = stripOuterQuotes(process.env.REDIS_URL || "");
+var rawEnv = stripOuterQuotes(process.env.AEGIS_ENV || "prod").toLowerCase();
 var defaultEnv = rawEnv === "staging" || rawEnv === "dev" ? rawEnv : "prod";
 var hasPostgresConfig = databaseUrl.length > 0 && /^postgres(ql)?:\/\//i.test(databaseUrl);
 var pgPool = null;
 var pgReady = false;
+var pgSchemaReady = false;
+var schemaInitPromise = null;
+var lastPgError = null;
 var redisClient = null;
 var redisReady = false;
 var BOOTSTRAP_SCHEMA_SQL = `
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
-
 CREATE TABLE IF NOT EXISTS tenants (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     slug            TEXT NOT NULL UNIQUE,
@@ -304,29 +375,116 @@ CREATE TABLE IF NOT EXISTS control_plane_broadcast_messages (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 `;
+async function ensureSchemaReady() {
+  if (!pgPool) return false;
+  if (pgSchemaReady) return true;
+  if (schemaInitPromise) {
+    await schemaInitPromise;
+    return pgSchemaReady;
+  }
+  schemaInitPromise = (async () => {
+    try {
+      const existing = await pgPool.query(
+        `SELECT (
+           to_regclass('public.tenants') IS NULL OR
+           to_regclass('public.api_services') IS NULL OR
+           to_regclass('public.gateway_security_policies') IS NULL OR
+           to_regclass('public.gateway_audit_events') IS NULL OR
+           to_regclass('public.control_plane_admins') IS NULL OR
+           to_regclass('public.control_plane_oauth_clients') IS NULL OR
+           to_regclass('public.control_plane_broadcast_messages') IS NULL
+         ) AS missing`
+      );
+      const colCheck = await pgPool.query(
+        `SELECT COUNT(*)::text AS cnt
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'api_services'
+           AND column_name IN ('description', 'rate_limit_burst', 'pqc_cipher_suite', 'routes_json', 'owner_uid')`
+      );
+      if (!existing.rows[0]?.missing && Number(colCheck.rows[0]?.cnt || "0") === 5) {
+        pgSchemaReady = true;
+        lastPgError = null;
+        console.log("[aegisgate-cp] PostgreSQL schema already present (Single Source of Truth active)");
+        return;
+      }
+      await pgPool.query("CREATE EXTENSION IF NOT EXISTS pgcrypto").catch(() => void 0);
+      await pgPool.query(BOOTSTRAP_SCHEMA_SQL);
+      pgSchemaReady = true;
+      lastPgError = null;
+      console.log("[aegisgate-cp] PostgreSQL schema verified (Single Source of Truth active)");
+    } catch (err) {
+      const diag = classifyPgError(err);
+      lastPgError = diag;
+      pgSchemaReady = false;
+      console.error(
+        `[aegisgate-cp] PostgreSQL schema bootstrap error [${diag.code}]: ${diag.hint}`
+      );
+    } finally {
+      schemaInitPromise = null;
+    }
+  })();
+  await schemaInitPromise;
+  return pgSchemaReady;
+}
+async function probePostgres() {
+  if (!pgPool) {
+    pgReady = false;
+    return false;
+  }
+  try {
+    await pgPool.query("SELECT 1");
+    pgReady = true;
+    if (!pgSchemaReady) {
+      await ensureSchemaReady();
+    } else {
+      lastPgError = null;
+    }
+    return pgSchemaReady;
+  } catch (err) {
+    pgReady = false;
+    const diag = classifyPgError(err);
+    lastPgError = diag;
+    console.error(`[aegisgate-cp] PostgreSQL probe failed [${diag.code}]: ${diag.hint}`);
+    return false;
+  }
+}
 async function initDatastores() {
   if (hasPostgresConfig) {
     const rawMax = Number(process.env.PG_MAX_CONNECTIONS || 10);
     const max = Number.isFinite(rawMax) ? Math.max(2, Math.min(50, Math.round(rawMax))) : 10;
+    try {
+      const parsed = new URL(databaseUrl);
+      console.log(
+        `[aegisgate-cp] Connecting to PostgreSQL target host=${parsed.hostname} port=${parsed.port || "5432"} db=${parsed.pathname.replace(/^\//, "") || "postgres"}`
+      );
+    } catch {
+      lastPgError = {
+        code: "INVALID_URL",
+        hint: "DATABASE_URL format is invalid. URL-encode special characters in the password and avoid extra quotes."
+      };
+      console.error(`[aegisgate-cp] ${lastPgError.hint}`);
+    }
     pgPool = new Pool({
       connectionString: databaseUrl,
       max,
       connectionTimeoutMillis: 5e3,
       idleTimeoutMillis: 3e4
     });
-    try {
-      await pgPool.query(BOOTSTRAP_SCHEMA_SQL);
-      pgReady = true;
+    const ok = await probePostgres();
+    if (ok) {
       console.log("[aegisgate-cp] Connected to PostgreSQL (Single Source of Truth active)");
-    } catch (err) {
-      pgReady = false;
-      console.error(
-        "[aegisgate-cp] PostgreSQL connection failed:",
-        err instanceof Error ? err.message : "unknown error"
-      );
     }
   } else {
-    console.log("[aegisgate-cp] DATABASE_URL not configured \u2014 running in Firestore fallback mode");
+    if (databaseUrl.length > 0) {
+      lastPgError = {
+        code: "INVALID_URL",
+        hint: "DATABASE_URL must start with postgres:// or postgresql:// (check for stray quotes or prefix)."
+      };
+      console.error(`[aegisgate-cp] ${lastPgError.hint}`);
+    } else {
+      console.log("[aegisgate-cp] DATABASE_URL not configured \u2014 running in Firestore fallback mode");
+    }
   }
   if (redisUrl && /^rediss?:\/\//i.test(redisUrl)) {
     try {
@@ -534,36 +692,19 @@ async function startServer() {
     next();
   });
   app.get("/api/system/mode", async (_req, res) => {
-    let pgLive = false;
-    if (pgPool) {
-      try {
-        await pgPool.query("SELECT 1");
-        pgLive = true;
-        pgReady = true;
-      } catch {
-        pgLive = false;
-        pgReady = false;
-      }
-    }
+    const pgLive = await probePostgres();
     res.json({
       mode: pgLive ? "postgres" : "firestore",
       postgresConfigured: hasPostgresConfig,
       postgresConnected: pgLive,
+      postgresErrorCode: !pgLive && hasPostgresConfig ? lastPgError?.code || "UNREACHABLE" : void 0,
+      postgresHint: !pgLive && hasPostgresConfig ? lastPgError?.hint : void 0,
       redisConnected: redisReady,
       environment: defaultEnv
     });
   });
   app.get("/api/health", async (_req, res) => {
-    let pgLive = false;
-    if (pgPool) {
-      try {
-        await pgPool.query("SELECT 1");
-        pgLive = true;
-        pgReady = true;
-      } catch {
-        pgLive = false;
-      }
-    }
+    const pgLive = await probePostgres();
     res.json({
       ok: true,
       mode: pgLive ? "postgres" : "firestore",

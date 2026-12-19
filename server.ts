@@ -7,6 +7,7 @@ import { DecodedIdToken, getAuth } from 'firebase-admin/auth';
 import Redis from 'ioredis';
 import { Pool } from 'pg';
 import {
+  classifyPgError,
   deriveUpstreamPoolEntry,
   isValidUuid,
   normalizeContextPath,
@@ -15,6 +16,7 @@ import {
   pqcCipherLabelForProfile,
   resolveServerRole,
   sanitizeServicePatch,
+  stripOuterQuotes,
   validateTenantInput,
 } from './src/utils/controlPlanePayload';
 
@@ -42,21 +44,22 @@ const adminApp = getApps().length
   : initializeApp(firebaseProjectId ? { projectId: firebaseProjectId } : undefined);
 const adminAuth = getAuth(adminApp);
 
-const databaseUrl = (process.env.DATABASE_URL || '').trim();
-const redisUrl = (process.env.REDIS_URL || '').trim();
-const rawEnv = (process.env.AEGIS_ENV || 'prod').trim().toLowerCase();
+const databaseUrl = stripOuterQuotes(process.env.DATABASE_URL || '');
+const redisUrl = stripOuterQuotes(process.env.REDIS_URL || '');
+const rawEnv = stripOuterQuotes(process.env.AEGIS_ENV || 'prod').toLowerCase();
 const defaultEnv: 'prod' | 'staging' | 'dev' =
   rawEnv === 'staging' || rawEnv === 'dev' ? rawEnv : 'prod';
 
 const hasPostgresConfig = databaseUrl.length > 0 && /^postgres(ql)?:\/\//i.test(databaseUrl);
 let pgPool: Pool | null = null;
 let pgReady = false;
+let pgSchemaReady = false;
+let schemaInitPromise: Promise<void> | null = null;
+let lastPgError: { code: string; hint: string } | null = null;
 let redisClient: Redis | null = null;
 let redisReady = false;
 
 const BOOTSTRAP_SCHEMA_SQL = `
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
-
 CREATE TABLE IF NOT EXISTS tenants (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     slug            TEXT NOT NULL UNIQUE,
@@ -174,29 +177,120 @@ CREATE TABLE IF NOT EXISTS control_plane_broadcast_messages (
 );
 `;
 
+async function ensureSchemaReady(): Promise<boolean> {
+  if (!pgPool) return false;
+  if (pgSchemaReady) return true;
+  if (schemaInitPromise) {
+    await schemaInitPromise;
+    return pgSchemaReady;
+  }
+  schemaInitPromise = (async () => {
+    try {
+      const existing = await pgPool!.query<{ missing: boolean }>(
+        `SELECT (
+           to_regclass('public.tenants') IS NULL OR
+           to_regclass('public.api_services') IS NULL OR
+           to_regclass('public.gateway_security_policies') IS NULL OR
+           to_regclass('public.gateway_audit_events') IS NULL OR
+           to_regclass('public.control_plane_admins') IS NULL OR
+           to_regclass('public.control_plane_oauth_clients') IS NULL OR
+           to_regclass('public.control_plane_broadcast_messages') IS NULL
+         ) AS missing`
+      );
+      const colCheck = await pgPool!.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'api_services'
+           AND column_name IN ('description', 'rate_limit_burst', 'pqc_cipher_suite', 'routes_json', 'owner_uid')`
+      );
+      if (!existing.rows[0]?.missing && Number(colCheck.rows[0]?.cnt || '0') === 5) {
+        pgSchemaReady = true;
+        lastPgError = null;
+        console.log('[aegisgate-cp] PostgreSQL schema already present (Single Source of Truth active)');
+        return;
+      }
+
+      // Optional extension (PostgreSQL 13+ already provides gen_random_uuid() natively)
+      await pgPool!.query('CREATE EXTENSION IF NOT EXISTS pgcrypto').catch(() => undefined);
+      await pgPool!.query(BOOTSTRAP_SCHEMA_SQL);
+      pgSchemaReady = true;
+      lastPgError = null;
+      console.log('[aegisgate-cp] PostgreSQL schema verified (Single Source of Truth active)');
+    } catch (err) {
+      const diag = classifyPgError(err);
+      lastPgError = diag;
+      pgSchemaReady = false;
+      console.error(
+        `[aegisgate-cp] PostgreSQL schema bootstrap error [${diag.code}]: ${diag.hint}`
+      );
+    } finally {
+      schemaInitPromise = null;
+    }
+  })();
+  await schemaInitPromise;
+  return pgSchemaReady;
+}
+
+async function probePostgres(): Promise<boolean> {
+  if (!pgPool) {
+    pgReady = false;
+    return false;
+  }
+  try {
+    await pgPool.query('SELECT 1');
+    pgReady = true;
+    if (!pgSchemaReady) {
+      await ensureSchemaReady();
+    } else {
+      lastPgError = null;
+    }
+    return pgSchemaReady;
+  } catch (err) {
+    pgReady = false;
+    const diag = classifyPgError(err);
+    lastPgError = diag;
+    console.error(`[aegisgate-cp] PostgreSQL probe failed [${diag.code}]: ${diag.hint}`);
+    return false;
+  }
+}
+
 async function initDatastores() {
   if (hasPostgresConfig) {
     const rawMax = Number(process.env.PG_MAX_CONNECTIONS || 10);
     const max = Number.isFinite(rawMax) ? Math.max(2, Math.min(50, Math.round(rawMax))) : 10;
+    try {
+      const parsed = new URL(databaseUrl);
+      console.log(
+        `[aegisgate-cp] Connecting to PostgreSQL target host=${parsed.hostname} port=${parsed.port || '5432'} db=${parsed.pathname.replace(/^\//, '') || 'postgres'}`
+      );
+    } catch {
+      lastPgError = {
+        code: 'INVALID_URL',
+        hint: 'DATABASE_URL format is invalid. URL-encode special characters in the password and avoid extra quotes.',
+      };
+      console.error(`[aegisgate-cp] ${lastPgError.hint}`);
+    }
     pgPool = new Pool({
       connectionString: databaseUrl,
       max,
       connectionTimeoutMillis: 5000,
       idleTimeoutMillis: 30_000,
     });
-    try {
-      await pgPool.query(BOOTSTRAP_SCHEMA_SQL);
-      pgReady = true;
+    const ok = await probePostgres();
+    if (ok) {
       console.log('[aegisgate-cp] Connected to PostgreSQL (Single Source of Truth active)');
-    } catch (err) {
-      pgReady = false;
-      console.error(
-        '[aegisgate-cp] PostgreSQL connection failed:',
-        err instanceof Error ? err.message : 'unknown error'
-      );
     }
   } else {
-    console.log('[aegisgate-cp] DATABASE_URL not configured — running in Firestore fallback mode');
+    if (databaseUrl.length > 0) {
+      lastPgError = {
+        code: 'INVALID_URL',
+        hint: 'DATABASE_URL must start with postgres:// or postgresql:// (check for stray quotes or prefix).',
+      };
+      console.error(`[aegisgate-cp] ${lastPgError.hint}`);
+    } else {
+      console.log('[aegisgate-cp] DATABASE_URL not configured — running in Firestore fallback mode');
+    }
   }
 
   if (redisUrl && /^rediss?:\/\//i.test(redisUrl)) {
@@ -442,37 +536,20 @@ async function startServer() {
 
   // Public runtime capability discovery (zero secrets exposed)
   app.get('/api/system/mode', async (_req, res) => {
-    let pgLive = false;
-    if (pgPool) {
-      try {
-        await pgPool.query('SELECT 1');
-        pgLive = true;
-        pgReady = true;
-      } catch {
-        pgLive = false;
-        pgReady = false;
-      }
-    }
+    const pgLive = await probePostgres();
     res.json({
       mode: pgLive ? 'postgres' : 'firestore',
       postgresConfigured: hasPostgresConfig,
       postgresConnected: pgLive,
+      postgresErrorCode: !pgLive && hasPostgresConfig ? lastPgError?.code || 'UNREACHABLE' : undefined,
+      postgresHint: !pgLive && hasPostgresConfig ? lastPgError?.hint : undefined,
       redisConnected: redisReady,
       environment: defaultEnv,
     });
   });
 
   app.get('/api/health', async (_req, res) => {
-    let pgLive = false;
-    if (pgPool) {
-      try {
-        await pgPool.query('SELECT 1');
-        pgLive = true;
-        pgReady = true;
-      } catch {
-        pgLive = false;
-      }
-    }
+    const pgLive = await probePostgres();
     res.json({
       ok: true,
       mode: pgLive ? 'postgres' : 'firestore',

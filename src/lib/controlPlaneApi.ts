@@ -16,6 +16,8 @@ export interface SystemModeInfo {
   mode: StorageMode;
   postgresConfigured: boolean;
   postgresConnected: boolean;
+  postgresErrorCode?: string;
+  postgresHint?: string;
   redisConnected: boolean;
   environment: string;
 }
@@ -135,6 +137,12 @@ export async function getSystemMode(): Promise<SystemModeInfo> {
       mode: data.mode === 'postgres' ? 'postgres' : 'firestore',
       postgresConfigured: Boolean(data.postgresConfigured),
       postgresConnected: Boolean(data.postgresConnected),
+      postgresErrorCode:
+        typeof data.postgresErrorCode === 'string' && data.postgresErrorCode
+          ? data.postgresErrorCode
+          : undefined,
+      postgresHint:
+        typeof data.postgresHint === 'string' && data.postgresHint ? data.postgresHint : undefined,
       redisConnected: Boolean(data.redisConnected),
       environment: typeof data.environment === 'string' && data.environment ? data.environment : 'prod',
     };

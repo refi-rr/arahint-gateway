@@ -212,3 +212,81 @@ export function resolveServerRole(input: {
   }
   return { role: 'readonly', provider: 'password', canMutate: false };
 }
+
+export function stripOuterQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+export function classifyPgError(err: unknown): { code: string; hint: string } {
+  const e = (err || {}) as { code?: unknown; message?: unknown };
+  const code = typeof e.code === 'string' ? e.code.trim() : '';
+  const msg = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+
+  if (code === 'ECONNREFUSED' || msg.includes('econnrefused') || msg.includes('connection refused')) {
+    return {
+      code: 'ECONNREFUSED',
+      hint: 'Connection refused. Inside Docker use host.docker.internal (not localhost/127.0.0.1), and confirm PostgreSQL listen_addresses accepts container traffic.',
+    };
+  }
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || msg.includes('enotfound') || msg.includes('getaddrinfo')) {
+    return {
+      code: code || 'ENOTFOUND',
+      hint: 'PostgreSQL hostname could not be resolved from inside the aegisgate-fe container.',
+    };
+  }
+  if (code === 'ETIMEDOUT' || msg.includes('timeout') || msg.includes('timed out')) {
+    return {
+      code: 'ETIMEDOUT',
+      hint: 'Connection timed out. Check host firewall (firewalld/ufw) so the Docker bridge subnet can reach PostgreSQL port 5432.',
+    };
+  }
+  if (code === '28P01' || msg.includes('password authentication failed')) {
+    return {
+      code: '28P01',
+      hint: 'Password authentication failed. Verify credentials in DATABASE_URL and URL-encode special characters (e.g. @ # : / %).',
+    };
+  }
+  if (code === '28000' || msg.includes('pg_hba.conf')) {
+    return {
+      code: '28000',
+      hint: 'Rejected by pg_hba.conf. Allow the Docker network subnet in PostgreSQL pg_hba.conf and reload PostgreSQL.',
+    };
+  }
+  if (code === '3D000' || (msg.includes('database') && msg.includes('does not exist'))) {
+    return {
+      code: '3D000',
+      hint: 'Target database in DATABASE_URL does not exist.',
+    };
+  }
+  if (code === '42501' || msg.includes('permission denied')) {
+    return {
+      code: '42501',
+      hint: 'Insufficient PostgreSQL privilege to initialize tables. Run migrations 001-004 as DB owner or grant privileges to the app role.',
+    };
+  }
+  if (msg.includes('ssl') || msg.includes('tls') || msg.includes('certificate')) {
+    return {
+      code: 'SSL_ERROR',
+      hint: 'TLS/SSL handshake failed. Check the sslmode parameter in DATABASE_URL (e.g. sslmode=disable for local private network, or valid CA cert).',
+    };
+  }
+  if (msg.includes('invalid url') || code === 'ERR_INVALID_URL') {
+    return {
+      code: 'INVALID_URL',
+      hint: 'DATABASE_URL format is invalid. URL-encode special characters in the password and avoid extra quotes.',
+    };
+  }
+  return {
+    code: code || 'UNKNOWN',
+    hint: 'PostgreSQL could not be reached. Inspect "docker logs aegisgate-fe" on the server for the exact reason.',
+  };
+}
+
