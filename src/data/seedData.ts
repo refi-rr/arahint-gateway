@@ -1583,7 +1583,9 @@ RUN if [ -f package-lock.json ]; then npm ci --legacy-peer-deps; else npm instal
 COPY . .
 RUN npm run build
 
-FROM nginxinc/nginx-unprivileged:1.27-alpine
+FROM nginx/nginx-unprivileged:stable-alpine-slim
+USER root
+RUN apk upgrade --no-cache
 COPY --chown=nginx:nginx docker/nginx.fe.conf /etc/nginx/conf.d/default.conf
 COPY --from=builder --chown=nginx:nginx /app/dist /usr/share/nginx/html
 EXPOSE 8130
