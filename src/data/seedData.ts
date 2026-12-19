@@ -1616,8 +1616,10 @@ RUN cargo chef cook --release --recipe-path recipe.json
 COPY gateway-rust/ .
 RUN cargo build --release --bin aegisgate-proxy
 
-FROM gcr.io/distroless/cc-debian12:nonroot
-COPY --from=builder /app/target/release/aegisgate-proxy /usr/local/bin/aegisgate-proxy
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* && groupadd --system --gid 65532 nonroot && useradd --system --uid 65532 --gid nonroot --home-dir /etc/aegisgate --shell /usr/sbin/nologin nonroot && mkdir -p /etc/aegisgate /var/lib/aegisgate && chown -R nonroot:nonroot /etc/aegisgate /var/lib/aegisgate
+WORKDIR /etc/aegisgate
+COPY --from=builder --chown=nonroot:nonroot /app/target/release/aegisgate-proxy /usr/local/bin/aegisgate-proxy
 EXPOSE 8131 8443 9090
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/aegisgate-proxy"]`,
