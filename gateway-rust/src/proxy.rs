@@ -209,7 +209,7 @@ impl AegisGatewayProxy {
         code: &str,
         title: &str,
         detail: &str,
-        extra_headers: &[(&str, String)],
+        extra_headers: &[(&'static str, String)],
     ) -> Result<bool> {
         ctx.response_status = status;
         let body = build_rfc9457_body(status, code, title, detail, &ctx.normalized_path, &ctx.trace_id);
