@@ -1576,10 +1576,10 @@ pub fn install_quantum_safe_provider() -> Result<(), String> {
     role: 'Separate Frontend Container strictly bound to Port 8130',
     language: 'dockerfile',
     content: `# docker/Dockerfile.frontend
-FROM node:22-alpine AS builder
+FROM node:22-bookworm-slim AS builder
 WORKDIR /app
-COPY package.json ./
-RUN npm ci
+COPY package.json bun.lock* package-lock.json* ./
+RUN if [ -f package-lock.json ]; then npm ci --legacy-peer-deps; else npm install --legacy-peer-deps; fi
 COPY . .
 RUN npm run build
 
