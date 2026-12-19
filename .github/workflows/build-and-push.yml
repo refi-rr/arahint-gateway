@@ -1,82 +1,507 @@
-name: Build & Push AegisGate Containers (GitHub Runner)
+# .github/workflows/deploy.yml
+name: Deploy arahint-gateway (AegisGate) to RHEL (DevSecOps + PQC)
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-arahint-gateway-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  REGISTRY: ghcr.io
-  BE_IMAGE: ${{ github.repository_owner }}/aegisgate-gateway
-  FE_IMAGE: ${{ github.repository_owner }}/aegisgate-fe
+  STACK_DIR: /opt/stacks/arahint-gateway
+  BE_IMAGE: aegisgate-gateway:latest
+  FE_IMAGE: aegisgate-fe:latest
+  # Sesuaikan 4 path di bawah dengan struktur repositori arahint-gateway
+  BE_CONTEXT: .
+  BE_DOCKERFILE: Dockerfile.gateway
+  FE_CONTEXT: .
+  FE_DOCKERFILE: Dockerfile.fe
+  FE_DOMAIN: https://api-management.arahint.id
+  BE_DOMAIN: https://api-gateway.arahint.id
 
 jobs:
-  # Job 1: Compile Rust Pingora Gateway strictly on GitHub Runner & push distroless image
-  build-rust-gateway:
+  # ============================================================
+  # STAGE 1: SECRET SCANNING (Gitleaks)
+  # ============================================================
+  stage-1-secret-scan:
+    name: "1. Secret Scan (Gitleaks)"
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     steps:
-      - name: Checkout repository
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks (Warn Only)
+        run: |
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:latest \
+            detect --source=/repo --redact \
+            --report-format json --report-path /repo/gitleaks-report.json \
+            --exit-code 0
+          [ -s gitleaks-report.json ] || echo '[]' > gitleaks-report.json
+          COUNT=$(jq length gitleaks-report.json)
+          if [ "$COUNT" -gt 0 ]; then
+            echo "::warning title=Secret findings::${COUNT} secret tercatat di artifact gitleaks-report.json"
+            jq -r '.[] | "  \(.RuleID)  \(.File):\(.StartLine)  commit=\(.Commit[0:7])"' gitleaks-report.json
+          fi
+
+      - name: Upload Gitleaks report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 1-gitleaks-report-${{ github.run_number }}
+          retention-days: 14
+          path: gitleaks-report.json
+
+  # ============================================================
+  # STAGE 2: SAST CODE SECURITY SCAN (Semgrep)
+  # ============================================================
+  stage-2-sast-scan:
+    name: "2. SAST Code Scan (Semgrep)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to GitHub Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+      - name: Run Semgrep SAST
+        uses: semgrep/semgrep-action@v1
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          config: >-
+            p/security-audit
+            p/owasp-top-ten
+        env:
+          SEMGREP_SEND_METRICS: "off"
 
-      - name: Build & Push Rust Pingora Data Plane Image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: docker/Dockerfile.gateway
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.BE_IMAGE }}:latest
-            ${{ env.REGISTRY }}/${{ env.BE_IMAGE }}:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-  # Job 2: Build Frontend Control Plane (Port 8130) separately & push to registry
-  build-frontend-control-plane:
+  # ============================================================
+  # STAGE 3: SCA DEPENDENCY & IAC MISCONFIG SCAN (Trivy FS)
+  # ============================================================
+  stage-3-sca-iac-scan:
+    name: "3. SCA & IaC Scan (Trivy FS)"
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     steps:
-      - name: Checkout repository
+      - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - name: Run Trivy FS (Vuln & Misconfig)
+        run: |
+          set -o pipefail
+          touch .trivyignore
+          docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/aquasecurity/trivy:latest fs \
+            --scanners vuln,misconfig \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --ignorefile .trivyignore \
+            --format table --exit-code 1 . 2>&1 | tee trivy-fs.txt
 
-      - name: Login to GitHub Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+      - name: Upload Trivy FS report
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          name: 3-trivy-fs-report-${{ github.run_number }}
+          retention-days: 14
+          path: trivy-fs.txt
 
-      - name: Build & Push Frontend Dashboard Image (Port 8130)
-        uses: docker/build-push-action@v6
+  # ============================================================
+  # STAGE 3B: POST-QUANTUM CRYPTOGRAPHY SCAN (PQC + Policy Gate)
+  # ============================================================
+  stage-3b-pqc-scan:
+    name: "3b. PQC Crypto Scan"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run PQC Scan
+        id: pqc
+        uses: sachhg/pqc-scan@v0.2.2
         with:
-          context: .
-          file: docker/Dockerfile.frontend
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.FE_IMAGE }}:latest
-            ${{ env.REGISTRY }}/${{ env.FE_IMAGE }}:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          path: .
+          output-sarif: pqc-scan.sarif
+          fail-on-findings: false
+          upload-sarif: false
+          job-summary: false
+
+      - name: Classify & Label PQC Findings (Downgrade False Positives)
+        env:
+          SARIF_OUTPUT: pqc-scan.sarif
+          # Ubah ke "true" setelah temuan kripto/TLS & .pqc-allowlist.json diverifikasi
+          PQC_ENFORCE: "false"
+        run: |
+          set -euo pipefail
+
+          SARIF_FILE="${SARIF_OUTPUT:-pqc-scan.sarif}"
+          if [ ! -f "$SARIF_FILE" ]; then
+            echo "::warning title=PQC SARIF Missing::File ${SARIF_FILE} tidak ditemukan; melewati klasifikasi policy gate."
+            echo '[]' > pqc-classified.json
+            exit 0
+          fi
+
+          cp "$SARIF_FILE" pqc-raw.sarif
+
+          ALLOWLIST=".pqc-allowlist.json"
+          if [ ! -f "$ALLOWLIST" ]; then
+            echo '{"exclude_path_regex":[],"rules":[]}' > "$ALLOWLIST"
+          fi
+
+          jq --slurpfile allow "$ALLOWLIST" '
+            ($allow[0]) as $cfg |
+            [
+              .runs[]?.results[]? |
+              . as $r |
+              (($r.locations[0].physicalLocation.artifactLocation.uri // "") | ltrimstr("./")) as $uri |
+              ($r.locations[0].physicalLocation.region.startLine // 0) as $line |
+              ($r.ruleId // "UNKNOWN") as $rule |
+              ($r.level // "warning") as $rawLevel |
+              ($r.message.text // "") as $msg |
+              ($msg + " " + (($r.properties // {}) | tostring)) as $searchText |
+              (any($cfg.exclude_path_regex[]?; . as $re | ($uri | test($re)))) as $isTest |
+              ([ $cfg.rules[]? | . as $rc | select(
+                ($rc.ruleId == $rule) and
+                ($rc.file == $uri) and
+                (($rc.line == null) or ($rc.line == $line)) and
+                (($rc.message_regex == null) or ($searchText | test($rc.message_regex; "i")))
+              ) ] | .[0]) as $matchedRule |
+              (if $isTest then
+                {
+                  effectiveStatus: "✅ SAFE (Test Only)",
+                  downgraded: true,
+                  reason: "Unit test / non-production code"
+                }
+              elif $matchedRule != null then
+                {
+                  effectiveStatus: "✅ ACCEPTED (Info)",
+                  downgraded: true,
+                  reason: ($matchedRule.reason // "Approved in .pqc-allowlist.json")
+                }
+              else
+                {
+                  effectiveStatus: (if $rawLevel == "error" then "🔴 ACTION REQUIRED" else "🟡 REVIEW" end),
+                  downgraded: false,
+                  reason: "Belum ada di .pqc-allowlist.json"
+                }
+              end) as $cls |
+              {
+                ruleId: $rule,
+                rawLevel: $rawLevel,
+                file: $uri,
+                line: $line,
+                message: $msg,
+                effectiveStatus: $cls.effectiveStatus,
+                downgraded: $cls.downgraded,
+                reason: $cls.reason
+              }
+            ]
+          ' pqc-raw.sarif > pqc-classified.json
+
+          TOTAL=$(jq 'length' pqc-classified.json)
+          SAFE_COUNT=$(jq '[.[] | select(.downgraded == true)] | length' pqc-classified.json)
+          ACTIVE_COUNT=$(jq '[.[] | select(.downgraded == false)] | length' pqc-classified.json)
+          BLOCKING_COUNT=$(jq '[.[] | select(.downgraded == false and .rawLevel == "error")] | length' pqc-classified.json)
+
+          {
+            echo "### PQC Security Classification Report"
+            echo "| Status | Jumlah |"
+            echo "| :--- | :---: |"
+            echo "| 🔴 Action Required / Review (Unapproved) | **${ACTIVE_COUNT}** |"
+            echo "| ✅ Safe / Accepted False Positive (Info) | **${SAFE_COUNT}** |"
+            echo "| Total Raw Findings | ${TOTAL} |"
+            echo ""
+            if [ "$TOTAL" -gt 0 ]; then
+              echo "| Effective Status | Raw Level | Rule | Location | Keterangan |"
+              echo "| :--- | :---: | :---: | :--- | :--- |"
+              jq -r 'sort_by(.downgraded)[] | "| \(.effectiveStatus) | `\(.rawLevel)` | `\(.ruleId)` | `\(.file):\(.line)` | \(.reason) |"' pqc-classified.json
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo ">> PQC Classification: total=${TOTAL}, safe_accepted=${SAFE_COUNT}, unapproved=${ACTIVE_COUNT}, blocking=${BLOCKING_COUNT}"
+
+          if [ "$ACTIVE_COUNT" -gt 0 ]; then
+            jq -r '.[] | select(.downgraded == false) | "  [\(.effectiveStatus)] \(.ruleId)  \(.file):\(.line)"' pqc-classified.json
+            if [ "$PQC_ENFORCE" = "true" ] && [ "$BLOCKING_COUNT" -gt 0 ]; then
+              echo "::error title=PQC Policy Gate Failed::Ditemukan ${BLOCKING_COUNT} temuan PQC Critical/High baru di luar .pqc-allowlist.json."
+              exit 1
+            else
+              echo "::warning title=PQC Unapproved Findings::${ACTIVE_COUNT} temuan aktif di luar .pqc-allowlist.json (PQC_ENFORCE=${PQC_ENFORCE})."
+            fi
+          else
+            echo ">> PQC Policy Gate BERSIH: seluruh temuan sudah terklasifikasi aman/accepted."
+          fi
+
+      - name: Upload PQC reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3b-pqc-scan-report-${{ github.run_number }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            pqc-classified.json
+            pqc-raw.sarif
+
+  # ============================================================
+  # STAGE 4 & 5: BUILD IMAGES, TRIVY SCAN ON RUNNER & SHIP TO RHEL
+  # (Eliminates outbound Docker Hub / GHCR pulls & Rust build load on RHEL)
+  # ============================================================
+  stage-4-5-build-scan-ship:
+    name: "4 & 5. Build, Trivy Image Scan & Ship to RHEL"
+    needs:
+      - stage-1-secret-scan
+      - stage-2-sast-scan
+      - stage-3-sca-iac-scan
+      - stage-3b-pqc-scan
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Verify Dockerfile paths
+        run: |
+          set -euo pipefail
+          test -f "$BE_DOCKERFILE" || { echo "::error::BE_DOCKERFILE tidak ditemukan: $BE_DOCKERFILE"; exit 1; }
+          test -f "$FE_DOCKERFILE" || { echo "::error::FE_DOCKERFILE tidak ditemukan: $FE_DOCKERFILE"; exit 1; }
+          echo ">> Dockerfile terverifikasi: BE=$BE_DOCKERFILE (ctx=$BE_CONTEXT), FE=$FE_DOCKERFILE (ctx=$FE_CONTEXT)"
+
+      - name: Configure SSH key for RHEL transfer
+        env:
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SERVER_SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+      - name: Read frontend VITE_* build args from RHEL .env
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS=(
+            -i ~/.ssh/deploy_key
+            -p "${SERVER_PORT:-22}"
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=no
+            -o UserKnownHostsFile=/dev/null
+            -o ConnectTimeout=15
+          )
+          ARGS_FILE="$RUNNER_TEMP/aegisgate-fe.env"
+          : > "$ARGS_FILE"
+
+          REMOTE_LINES=$(ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_HOST}" \
+            "grep -E '^VITE_[A-Z0-9_]+=' '${STACK_DIR}/.env' 2>/dev/null || true")
+
+          ARG_KEYS=""
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [ -z "$line" ] && continue
+            key="${line%%=*}"
+            val="${line#*=}"
+            val="${val%\"}"; val="${val#\"}"
+            val="${val%\'}"; val="${val#\'}"
+            [ -z "$val" ] && continue
+            if [[ "$key" =~ (KEY|SECRET|TOKEN|PASS) ]]; then
+              echo "::add-mask::$val"
+            fi
+            printf '%s=%s\n' "$key" "$val" >> "$ARGS_FILE"
+            ARG_KEYS="${ARG_KEYS} ${key}"
+          done <<< "$REMOTE_LINES"
+
+          echo ">> Resolved VITE_* build arg keys:${ARG_KEYS:- (none — menggunakan default Dockerfile)}"
+
+      - name: Build Docker images on GitHub Runner (linux/amd64)
+        run: |
+          set -euo pipefail
+          FE_BUILD_ARGS=()
+          if [ -f "$RUNNER_TEMP/aegisgate-fe.env" ]; then
+            while IFS= read -r line; do
+              [ -n "$line" ] && FE_BUILD_ARGS+=(--build-arg "$line")
+            done < "$RUNNER_TEMP/aegisgate-fe.env"
+          fi
+
+          echo ">> [1/2] Building ${BE_IMAGE}..."
+          docker build --platform linux/amd64 --progress=plain \
+            -f "$BE_DOCKERFILE" \
+            -t "$BE_IMAGE" "$BE_CONTEXT"
+
+          echo ">> [2/2] Building ${FE_IMAGE}..."
+          docker build --platform linux/amd64 --progress=plain \
+            -f "$FE_DOCKERFILE" \
+            ${FE_BUILD_ARGS[@]+"${FE_BUILD_ARGS[@]}"} \
+            -t "$FE_IMAGE" "$FE_CONTEXT"
+
+          docker images --format 'table {{.Repository}}:{{.Tag}}\t{{.Size}}' | grep -E 'aegisgate-(gateway|fe)' || true
+
+      - name: Scan Built Docker Images (Trivy)
+        run: |
+          set -euo pipefail
+          touch .trivyignore
+          : > trivy-image.txt
+          for img in "$BE_IMAGE" "$FE_IMAGE"; do
+            echo ">> Scanning container image: $img" | tee -a trivy-image.txt
+            docker run --rm \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              -v "$PWD/.trivyignore:/.trivyignore:ro" \
+              ghcr.io/aquasecurity/trivy:latest image \
+              --severity HIGH,CRITICAL \
+              --ignore-unfixed \
+              --ignorefile /.trivyignore \
+              --exit-code 1 "$img" 2>&1 | tee -a trivy-image.txt
+          done
+
+      - name: Upload Trivy Image Scan report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 5-trivy-image-report-${{ github.run_number }}
+          retention-days: 14
+          path: trivy-image.txt
+
+      - name: Sync Git & Ship Verified Images to RHEL over SSH
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS=(
+            -i ~/.ssh/deploy_key
+            -p "${SERVER_PORT:-22}"
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=no
+            -o UserKnownHostsFile=/dev/null
+            -o ServerAliveInterval=20
+            -o ServerAliveCountMax=15
+          )
+
+          echo ">> Syncing repo & tagging previous images for zero-network rollback..."
+          ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_HOST}" \
+            bash -s -- "$STACK_DIR" "$BE_IMAGE" "$FE_IMAGE" <<'EOF'
+            set -euo pipefail
+            STACK_DIR="$1"
+            BE_IMAGE="$2"
+            FE_IMAGE="$3"
+            cd "$STACK_DIR"
+            git rev-parse HEAD > /tmp/.arahint-gateway-prev-commit
+            git fetch origin main
+            git reset --hard origin/main
+            touch .trivyignore
+            docker image inspect "$BE_IMAGE" >/dev/null 2>&1 && docker tag "$BE_IMAGE" aegisgate-gateway:prev || true
+            docker image inspect "$FE_IMAGE" >/dev/null 2>&1 && docker tag "$FE_IMAGE" aegisgate-fe:prev || true
+          EOF
+
+          echo ">> Streaming verified images to RHEL (docker save | gzip -1 | ssh docker load)..."
+          docker save "$BE_IMAGE" "$FE_IMAGE" \
+            | gzip -1 \
+            | ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_HOST}" "gunzip | docker load"
+
+          echo ">> Shipped commit: ${GITHUB_SHA::7}"
+
+      - name: Cleanup SSH key & temp build args
+        if: always()
+        run: rm -f ~/.ssh/deploy_key "$RUNNER_TEMP/aegisgate-fe.env"
+
+  # ============================================================
+  # STAGE 6: DEPLOY CONTAINERS & HEALTH CHECK (+ AUTO-ROLLBACK)
+  # ============================================================
+  stage-6-deploy:
+    name: "6. Deploy & Health Check"
+    needs: [stage-4-5-build-scan-ship]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compose Up & Auto-Rollback on Failure
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT }}
+          command_timeout: 15m
+          script: |
+            set -euo pipefail
+            STACK_DIR="${{ env.STACK_DIR }}"
+            BE_IMAGE="${{ env.BE_IMAGE }}"
+            FE_IMAGE="${{ env.FE_IMAGE }}"
+
+            cd "$STACK_DIR"
+            PREV_COMMIT="$(cat /tmp/.arahint-gateway-prev-commit 2>/dev/null || true)"
+
+            if ! AEGIS_BE_IMAGE="$BE_IMAGE" AEGIS_FE_IMAGE="$FE_IMAGE" \
+              docker compose up -d --no-build --pull never --remove-orphans --wait --wait-timeout 120; then
+              echo "!! Container gagal healthy. Logs terakhir:"
+              docker compose logs --tail=50 || true
+              if [ -n "$PREV_COMMIT" ]; then
+                echo "!! Rollback ke $PREV_COMMIT menggunakan image :prev (zero-network)..."
+                git reset --hard "$PREV_COMMIT"
+                docker image inspect aegisgate-gateway:prev >/dev/null 2>&1 && docker tag aegisgate-gateway:prev "$BE_IMAGE" || true
+                docker image inspect aegisgate-fe:prev >/dev/null 2>&1 && docker tag aegisgate-fe:prev "$FE_IMAGE" || true
+                AEGIS_BE_IMAGE="$BE_IMAGE" AEGIS_FE_IMAGE="$FE_IMAGE" \
+                  docker compose up -d --no-build --pull never --remove-orphans --wait --wait-timeout 120
+                echo "!! Rollback ke $PREV_COMMIT selesai & healthy. Deploy commit baru tetap ditandai GAGAL."
+              fi
+              exit 1
+            fi
+
+            echo ">> Checking local admin probe / metrics on 127.0.0.1:9090..."
+            curl -sS -o /dev/null -w "localhost:9090/metrics -> HTTP %{http_code}\n" --max-time 5 http://127.0.0.1:9090/metrics || true
+            docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" | grep aegisgate || true
+            docker image prune -f
+
+  # ============================================================
+  # STAGE 7: POST-DEPLOY SMOKE TEST & SECURITY HEADER CHECK
+  # ============================================================
+  stage-7-post-deploy-verify:
+    name: "7. Post-Deploy Smoke & Security Check"
+    needs: [stage-6-deploy]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify Live Endpoints (FE & BE) & Security Headers
+        run: |
+          set -euo pipefail
+
+          check_endpoint() {
+            local LABEL="$1"
+            local URL="$2"
+            local MODE="$3" # "strict" (2xx/3xx) or "gateway" (tolak 000/5xx)
+            local HDR_FILE="$RUNNER_TEMP/hdr_${LABEL}.txt"
+
+            echo ">> Memeriksa ${LABEL}: ${URL}..."
+            local CODE
+            CODE=$(curl -sS -o /dev/null -D "$HDR_FILE" -w '%{http_code}' --max-time 20 "$URL" || echo "000")
+            echo "HTTP Status: ${CODE}"
+            head -n 15 "$HDR_FILE" 2>/dev/null || true
+
+            if [ "$MODE" = "strict" ]; then
+              if [ "$CODE" = "000" ] || [ "$CODE" -ge 400 ]; then
+                echo "::error title=Smoke Test Failed::${URL} mengembalikan HTTP ${CODE}"
+                exit 1
+              fi
+            else
+              if [ "$CODE" = "000" ] || [ "$CODE" -ge 500 ]; then
+                echo "::error title=Gateway Smoke Test Failed::${URL} mengembalikan HTTP ${CODE}"
+                exit 1
+              fi
+            fi
+
+            for header in "strict-transport-security" "x-content-type-options" "x-frame-options"; do
+              if ! grep -iq "^${header}:" "$HDR_FILE"; then
+                echo "::warning title=Missing Security Header::Header '${header}' tidak ditemukan pada ${URL}"
+              fi
+            done
+          }
+
+          check_endpoint "FE" "$FE_DOMAIN" "strict"
+          check_endpoint "BE" "$BE_DOMAIN" "gateway"
+
+          echo ">> DEPLOY SUKSES | Repo: arahint-gateway | Commit: ${GITHUB_SHA::7}"
