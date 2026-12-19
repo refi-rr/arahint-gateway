@@ -27,7 +27,6 @@ interface GlobalConsoleViewsProps {
   messages: BroadcastMessage[];
   onSendMessage: (msg: Omit<BroadcastMessage, 'id' | 'sentAt'>) => void;
   onUpdateTenantPqc: (tenantId: string, pqcProfile: PqcProfile) => void;
-  onSelectRole: (role: UserRole) => void;
   onSelectTenant: (tenantId: string) => void;
   onAddTenant: (tenant: Omit<Tenant, 'id' | 'ownerUid' | 'createdAtIso'>) => void;
 }
@@ -42,10 +41,10 @@ export const GlobalConsoleViews: React.FC<GlobalConsoleViewsProps> = ({
   messages,
   onSendMessage,
   onUpdateTenantPqc,
-  onSelectRole,
   onSelectTenant,
   onAddTenant,
 }) => {
+  const isAdmin = role === 'admin';
   // Global Audit filter
   const [categoryFilter, setCategoryFilter] = useState<'ALL' | AuditEventRecord['category']>('ALL');
 
@@ -137,29 +136,37 @@ export const GlobalConsoleViews: React.FC<GlobalConsoleViewsProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
-              {filteredAudit.map((ev) => (
-                <tr key={ev.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                  <td className="py-3 px-6 font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                    <span className="inline-flex items-center gap-1.5">
-                      <Clock className="w-3 h-3" />
-                      {ev.timestamp}
-                    </span>
+              {filteredAudit.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-12 px-6 text-center text-slate-500 dark:text-slate-400">
+                    No audit events recorded yet. Administrative actions will appear here chronologically.
                   </td>
-                  <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                    {ev.apiName || 'Organization'}
-                  </td>
-                  <td className="py-3 px-4 font-mono font-semibold text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
-                    {ev.event}
-                  </td>
-                  <td className="py-3 px-4 text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                    {ev.category}
-                  </td>
-                  <td className="py-3 px-4 font-mono text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                    {ev.actor}
-                  </td>
-                  <td className="py-3 px-6 text-slate-700 dark:text-slate-300">{ev.detail}</td>
                 </tr>
-              ))}
+              ) : (
+                filteredAudit.map((ev) => (
+                  <tr key={ev.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                    <td className="py-3 px-6 font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Clock className="w-3 h-3" />
+                        {ev.timestamp}
+                      </span>
+                    </td>
+                    <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                      {ev.apiName || 'Organization'}
+                    </td>
+                    <td className="py-3 px-4 font-mono font-semibold text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
+                      {ev.event}
+                    </td>
+                    <td className="py-3 px-4 text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                      {ev.category}
+                    </td>
+                    <td className="py-3 px-4 font-mono text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                      {ev.actor}
+                    </td>
+                    <td className="py-3 px-6 text-slate-700 dark:text-slate-300">{ev.detail}</td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
@@ -170,95 +177,101 @@ export const GlobalConsoleViews: React.FC<GlobalConsoleViewsProps> = ({
   if (mode === 'messages') {
     return (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <section className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-          <div className="flex items-center gap-2">
-            <MessageSquare className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-            <div>
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Broadcast Message
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Notify API consumers on the Developers Portal, Webhook listeners, or email lists.
-              </p>
-            </div>
-          </div>
-
-          <form onSubmit={handleBroadcast} className="space-y-3.5">
-            <div>
-              <label htmlFor="msg-title" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Subject
-              </label>
-              <input
-                id="msg-title"
-                type="text"
-                value={msgTitle}
-                onChange={(e) => setMsgTitle(e.target.value)}
-                placeholder="e.g. ML-KEM-768 PQC TLS Upgrade Complete"
-                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        {isAdmin && (
+          <section className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <MessageSquare className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
               <div>
-                <label htmlFor="msg-channel" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Channel
-                </label>
-                <select
-                  id="msg-channel"
-                  value={msgChannel}
-                  onChange={(e) => setMsgChannel(e.target.value as BroadcastMessage['channel'])}
-                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                >
-                  <option value="PORTAL_NOTIFICATION">Portal Notification</option>
-                  <option value="WEBHOOK">Webhook Callback</option>
-                  <option value="EMAIL">Email Dispatch</option>
-                </select>
-              </div>
-              <div>
-                <label htmlFor="msg-audience" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Target Audience
-                </label>
-                <select
-                  id="msg-audience"
-                  value={msgAudience}
-                  onChange={(e) => setMsgAudience(e.target.value)}
-                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                >
-                  <option value="All Tenant Subscribers (Prod)">All Tenant Subscribers (Prod)</option>
-                  {tenants.map((t) => (
-                    <option key={t.id} value={`${t.name} Subscribers`}>
-                      {t.name} Subscribers
-                    </option>
-                  ))}
-                </select>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Broadcast Message
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Notify API consumers on the Developers Portal, Webhook listeners, or email lists.
+                </p>
               </div>
             </div>
 
-            <div>
-              <label htmlFor="msg-body" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Message Content
-              </label>
-              <textarea
-                id="msg-body"
-                rows={4}
-                value={msgBody}
-                onChange={(e) => setMsgBody(e.target.value)}
-                placeholder="Write release notes, maintenance windows, or breaking change notices..."
-                className="w-full p-3 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-              />
-            </div>
+            <form onSubmit={handleBroadcast} className="space-y-3.5">
+              <div>
+                <label htmlFor="msg-title" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Subject
+                </label>
+                <input
+                  id="msg-title"
+                  type="text"
+                  value={msgTitle}
+                  onChange={(e) => setMsgTitle(e.target.value)}
+                  placeholder="e.g. ML-KEM-768 PQC TLS Upgrade Complete"
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+              </div>
 
-            <button
-              type="submit"
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors"
-            >
-              <Send className="w-3.5 h-3.5" />
-              Send Broadcast
-            </button>
-          </form>
-        </section>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="msg-channel" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Channel
+                  </label>
+                  <select
+                    id="msg-channel"
+                    value={msgChannel}
+                    onChange={(e) => setMsgChannel(e.target.value as BroadcastMessage['channel'])}
+                    className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="PORTAL_NOTIFICATION">Portal Notification</option>
+                    <option value="WEBHOOK">Webhook Callback</option>
+                    <option value="EMAIL">Email Dispatch</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="msg-audience" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Target Audience
+                  </label>
+                  <select
+                    id="msg-audience"
+                    value={msgAudience}
+                    onChange={(e) => setMsgAudience(e.target.value)}
+                    className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="All Tenant Subscribers (Prod)">All Tenant Subscribers (Prod)</option>
+                    {tenants.map((t) => (
+                      <option key={t.id} value={`${t.name} Subscribers`}>
+                        {t.name} Subscribers
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
 
-        <section className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+              <div>
+                <label htmlFor="msg-body" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Message Content
+                </label>
+                <textarea
+                  id="msg-body"
+                  rows={4}
+                  value={msgBody}
+                  onChange={(e) => setMsgBody(e.target.value)}
+                  placeholder="Write release notes, maintenance windows, or breaking change notices..."
+                  className="w-full p-3 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors"
+              >
+                <Send className="w-3.5 h-3.5" />
+                Send Broadcast
+              </button>
+            </form>
+          </section>
+        )}
+
+        <section
+          className={`${
+            isAdmin ? 'lg:col-span-7' : 'lg:col-span-12'
+          } bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden`}
+        >
           <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800">
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
               Sent Broadcast History
@@ -268,24 +281,30 @@ export const GlobalConsoleViews: React.FC<GlobalConsoleViewsProps> = ({
             </p>
           </div>
           <div className="divide-y divide-slate-200 dark:divide-slate-800">
-            {messages.map((m) => (
-              <div key={m.id} className="p-5 space-y-1.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    {m.title}
-                  </h3>
-                  <span className="font-mono text-[11px] text-indigo-700 dark:text-indigo-400">
-                    {m.channel} · {m.sentAt}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                  {m.body}
-                </p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-500">
-                  Audience: {m.audience}
-                </p>
+            {messages.length === 0 ? (
+              <div className="p-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                No broadcast messages have been sent yet.
               </div>
-            ))}
+            ) : (
+              messages.map((m) => (
+                <div key={m.id} className="p-5 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {m.title}
+                    </h3>
+                    <span className="font-mono text-[11px] text-indigo-700 dark:text-indigo-400">
+                      {m.channel} · {m.sentAt}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                    {m.body}
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-500">
+                    Audience: {m.audience}
+                  </p>
+                </div>
+              ))
+            )}
           </div>
         </section>
       </div>
@@ -301,38 +320,23 @@ export const GlobalConsoleViews: React.FC<GlobalConsoleViewsProps> = ({
             <Building2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Organization &amp; Console Role
+                Organization &amp; Access Policy
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Switch between Platform Admin (cross-tenant) and isolated Tenant Console mode, or configure Post-Quantum TLS per tenant.
+                Role is enforced server-side from Firebase Authentication and Firestore security rules.
               </p>
             </div>
           </div>
 
-          <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 bg-slate-50 dark:bg-slate-950">
-            <button
-              type="button"
-              onClick={() => onSelectRole('admin')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                role === 'admin'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              Platform Admin
-            </button>
-            <button
-              type="button"
-              onClick={() => onSelectRole('tenant')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                role === 'tenant'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              Tenant Console
-            </button>
-          </div>
+          <span
+            className={`px-3 py-1.5 text-xs font-mono font-semibold rounded-lg border ${
+              isAdmin
+                ? 'border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300'
+                : 'border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
+            }`}
+          >
+            {isAdmin ? 'ADMIN · FULL ACCESS' : 'GOOGLE SSO · READ-ONLY'}
+          </span>
         </div>
 
         <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
@@ -346,52 +350,61 @@ export const GlobalConsoleViews: React.FC<GlobalConsoleViewsProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
-              {tenants.map((t) => (
-                <tr key={t.id}>
-                  <td className="py-3 px-4">
-                    <div className="font-medium text-slate-900 dark:text-slate-100">{t.name}</div>
-                    <div className="text-slate-500 dark:text-slate-400">
-                      {t.plan} · {t.rateLimitRpm.toLocaleString()} rpm cap
-                    </div>
-                  </td>
-                  <td className="py-3 px-4 font-mono text-slate-600 dark:text-slate-400">
-                    /t/{t.slug}/*
-                  </td>
-                  <td className="py-3 px-4">
-                    <div className="inline-flex items-center gap-2">
-                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                      <select
-                        aria-label={`Quantum TLS profile for ${t.name}`}
-                        value={t.pqcProfile}
-                        onChange={(e) => onUpdateTenantPqc(t.id, e.target.value as PqcProfile)}
-                        className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                      >
-                        <option value="hybrid_x25519_mlkem768">Hybrid X25519 + ML-KEM-768</option>
-                        <option value="strict_mlkem1024">Strict ML-KEM-1024 + ML-DSA-87</option>
-                        <option value="classical_fallback">TLS 1.3 Classical X25519</option>
-                      </select>
-                    </div>
-                  </td>
-                  <td className="py-3 px-4 text-right">
-                    <button
-                      type="button"
-                      onClick={() => onSelectTenant(t.id)}
-                      className={`text-xs font-medium ${
-                        activeTenantId === t.id
-                          ? 'text-indigo-700 dark:text-indigo-400'
-                          : 'text-slate-600 dark:text-slate-400 hover:underline'
-                      }`}
-                    >
-                      {activeTenantId === t.id ? 'Active Scope' : 'Switch Scope'}
-                    </button>
+              {tenants.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="py-10 px-4 text-center text-slate-500 dark:text-slate-400">
+                    No tenants registered yet.
                   </td>
                 </tr>
-              ))}
+              ) : (
+                tenants.map((t) => (
+                  <tr key={t.id}>
+                    <td className="py-3 px-4">
+                      <div className="font-medium text-slate-900 dark:text-slate-100">{t.name}</div>
+                      <div className="text-slate-500 dark:text-slate-400">
+                        {t.plan} · {t.rateLimitRpm.toLocaleString()} rpm cap
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 font-mono text-slate-600 dark:text-slate-400">
+                      /t/{t.slug}/*
+                    </td>
+                    <td className="py-3 px-4">
+                      <div className="inline-flex items-center gap-2">
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                        <select
+                          aria-label={`Quantum TLS profile for ${t.name}`}
+                          disabled={!isAdmin}
+                          value={t.pqcProfile}
+                          onChange={(e) => onUpdateTenantPqc(t.id, e.target.value as PqcProfile)}
+                          className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60 disabled:cursor-not-allowed"
+                        >
+                          <option value="hybrid_x25519_mlkem768">Hybrid X25519 + ML-KEM-768</option>
+                          <option value="strict_mlkem1024">Strict ML-KEM-1024 + ML-DSA-87</option>
+                          <option value="classical_fallback">TLS 1.3 Classical X25519</option>
+                        </select>
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      <button
+                        type="button"
+                        onClick={() => onSelectTenant(t.id)}
+                        className={`text-xs font-medium ${
+                          activeTenantId === t.id
+                            ? 'text-indigo-700 dark:text-indigo-400'
+                            : 'text-slate-600 dark:text-slate-400 hover:underline'
+                        }`}
+                      >
+                        {activeTenantId === t.id ? 'Active Scope' : 'Switch Scope'}
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
 
-        {role === 'admin' && (
+        {isAdmin && (
           <form
             onSubmit={handleCreateTenant}
             className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end pt-3 border-t border-slate-200 dark:border-slate-800"

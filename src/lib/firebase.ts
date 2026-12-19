@@ -15,26 +15,36 @@ import {
   deleteDoc,
   doc,
   getDoc,
-  getDocFromServer,
   getDocs,
   getFirestore,
   limit,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
+  Timestamp,
   updateDoc,
-  where,
+  writeBatch,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { createDefaultGraviteeApiFields } from '../data/seedData';
-import { GatewayService, OAuthClientRecord, Tenant } from '../types/gateway';
+import {
+  AuditEventRecord,
+  AuthProviderType,
+  BroadcastMessage,
+  GatewayService,
+  OAuthClientRecord,
+  PqcProfile,
+  Tenant,
+  UserRole,
+} from '../types/gateway';
+import { resolveSessionRole } from '../utils/rbac';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
-
-export const BOOTSTRAPPED_ADMIN_EMAIL = 'refito.backup002@gmail.com';
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export enum OperationType {
   CREATE = 'create',
@@ -54,7 +64,6 @@ export interface FirestoreErrorInfo {
     email?: string | null;
     emailVerified?: boolean | null;
     isAnonymous?: boolean | null;
-    tenantId?: string | null;
     providerInfo?: {
       providerId?: string | null;
       email?: string | null;
@@ -74,7 +83,6 @@ export function handleFirestoreError(
       email: auth.currentUser?.email,
       emailVerified: auth.currentUser?.emailVerified,
       isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
       providerInfo:
         auth.currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
@@ -88,100 +96,190 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function testConnection() {
+export interface BootstrapStatus {
+  initialized: boolean;
+  initializedAtIso: string | null;
+}
+
+export interface AuthenticatedSession {
+  role: UserRole;
+  provider: AuthProviderType;
+  canMutate: boolean;
+  displayName: string;
+  email: string;
+}
+
+function toIsoString(val: unknown): string {
+  if (val instanceof Timestamp) {
+    return val.toDate().toISOString();
+  }
+  if (typeof val === 'string' && val.length > 0) {
+    return val;
+  }
+  return new Date().toISOString();
+}
+
+export async function checkAdminBootstrapStatus(): Promise<BootstrapStatus> {
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    const snap = await getDoc(doc(db, 'system', 'bootstrap'));
+    if (!snap.exists()) {
+      return { initialized: false, initializedAtIso: null };
     }
+    const data = snap.data();
+    return {
+      initialized: Boolean(data.initialized),
+      initializedAtIso: data.initializedAt ? toIsoString(data.initializedAt) : null,
+    };
+  } catch (error) {
+    console.warn('Bootstrap status check fallback:', error);
+    return { initialized: false, initializedAtIso: null };
   }
 }
-void testConnection();
 
-export async function signInWithGoogleSSO() {
-  return signInWithPopup(auth, googleProvider);
-}
-
-export async function signInWithEmailPassword(email: string, password: string) {
-  return signInWithEmailAndPassword(auth, email.trim(), password);
-}
-
-export async function registerWithEmailPassword(
+export async function bootstrapInitialAdmin(
   email: string,
   password: string,
   displayName: string
-) {
-  const credential = await createUserWithEmailAndPassword(auth, email.trim(), password);
-  if (displayName.trim()) {
-    await updateProfile(credential.user, { displayName: displayName.trim().slice(0, 100) });
+): Promise<User> {
+  const trimmedEmail = email.trim();
+  const trimmedName = displayName.trim().slice(0, 100);
+
+  // Double-check bootstrap lock before creating Auth account
+  const status = await checkAdminBootstrapStatus();
+  if (status.initialized) {
+    throw new Error('Initial admin account has already been configured. Please sign in instead.');
   }
-  await sendEmailVerification(credential.user);
-  return credential;
+
+  const credential = await createUserWithEmailAndPassword(auth, trimmedEmail, password);
+  const user = credential.user;
+
+  if (trimmedName) {
+    await updateProfile(user, { displayName: trimmedName });
+  }
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'system', 'bootstrap'), {
+      initialized: true,
+      initializedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'admins', user.uid), {
+      email: trimmedEmail.slice(0, 200),
+      grantedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'users', user.uid), {
+      uid: user.uid,
+      email: trimmedEmail.slice(0, 200),
+      displayName: (trimmedName || trimmedEmail.split('@')[0] || 'Platform Admin').slice(0, 100),
+      role: 'admin',
+      tenantId: 'org_primary',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (err) {
+    // Clean up newly created Auth user if bootstrap lock write was rejected (e.g. race condition)
+    try {
+      await user.delete();
+    } catch {
+      await signOut(auth);
+    }
+    throw err;
+  }
+
+  // Send verification email as best-effort without blocking initial login
+  try {
+    await sendEmailVerification(user);
+  } catch {
+    // Ignore optional verification mail delivery error
+  }
+
+  return user;
+}
+
+export async function signInAdminWithEmailPassword(email: string, password: string) {
+  return signInWithEmailAndPassword(auth, email.trim(), password);
+}
+
+export async function signInReadOnlyWithGoogleSSO() {
+  return signInWithPopup(auth, googleProvider);
 }
 
 export async function logoutUser() {
   return signOut(auth);
 }
 
-export function isVerifiedAdminUser(user: User | null): boolean {
-  if (!user) return false;
-  return Boolean(user.emailVerified && user.email === BOOTSTRAPPED_ADMIN_EMAIL);
-}
+export async function resolveAuthenticatedSession(user: User): Promise<AuthenticatedSession> {
+  const providerIds = user.providerData.map((p) => p.providerId);
+  const isGoogleOnly = providerIds.includes('google.com') && !providerIds.includes('password');
 
-export async function ensureUserProfileAndTenant(user: User): Promise<{
-  role: 'admin' | 'tenant';
-  tenantId: string;
-}> {
-  const isAdmin = isVerifiedAdminUser(user);
-  const role: 'admin' | 'tenant' = isAdmin ? 'admin' : 'tenant';
-  const defaultTenantId = `ten_${user.uid.slice(0, 16).replace(/[^a-zA-Z0-9_-]/g, '')}`;
-
-  if (!user.emailVerified) {
-    return { role, tenantId: defaultTenantId };
-  }
-
-  const userDocRef = doc(db, 'users', user.uid);
-  try {
-    const snap = await getDoc(userDocRef);
-    if (!snap.exists()) {
-      await setDoc(userDocRef, {
-        uid: user.uid,
-        email: (user.email || 'user@aegisgate.local').slice(0, 200),
-        displayName: (user.displayName || user.email?.split('@')[0] || 'Gateway User').slice(0, 100),
-        role,
-        tenantId: defaultTenantId,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      const data = snap.data();
-      return {
-        role: isAdmin ? 'admin' : data.role === 'admin' ? 'admin' : 'tenant',
-        tenantId: typeof data.tenantId === 'string' ? data.tenantId : defaultTenantId,
-      };
+  let isRegisteredAdmin = false;
+  if (!isGoogleOnly && providerIds.includes('password')) {
+    try {
+      const adminSnap = await getDoc(doc(db, 'admins', user.uid));
+      isRegisteredAdmin = adminSnap.exists();
+    } catch {
+      isRegisteredAdmin = false;
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}`);
   }
 
-  return { role, tenantId: defaultTenantId };
+  const resolved = resolveSessionRole({
+    providerIds,
+    isRegisteredAdmin,
+  });
+
+  // Upsert viewer profile for Google SSO users (always forced to 'readonly')
+  if (resolved.provider === 'google') {
+    try {
+      const userRef = doc(db, 'users', user.uid);
+      const userSnap = await getDoc(userRef);
+      if (!userSnap.exists()) {
+        await setDoc(userRef, {
+          uid: user.uid,
+          email: (user.email || 'viewer@google.sso').slice(0, 200),
+          displayName: (user.displayName || user.email?.split('@')[0] || 'Google SSO Viewer').slice(
+            0,
+            100
+          ),
+          role: 'readonly',
+          tenantId: 'readonly_viewer',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Read-only viewer profile write is best-effort and never grants permissions
+    }
+  }
+
+  return {
+    ...resolved,
+    displayName: user.displayName || user.email?.split('@')[0] || (resolved.role === 'admin' ? 'Platform Admin' : 'Read-Only Viewer'),
+    email: user.email || '',
+  };
 }
 
-export async function fetchFirestoreWorkspace(user: User, isAdmin: boolean) {
+export async function fetchFirestoreWorkspace(user: User): Promise<{
+  tenants: Tenant[];
+  services: GatewayService[];
+  oauthClients: OAuthClientRecord[];
+  auditEvents: AuditEventRecord[];
+  broadcastMessages: BroadcastMessage[];
+}> {
   const tenantsPath = 'tenants';
   const servicesPath = 'services';
   const oauthPath = 'oauthClients';
+  const auditPath = 'auditEvents';
+  const broadcastPath = 'broadcastMessages';
 
   let tenants: Tenant[] = [];
   let services: GatewayService[] = [];
   let oauthClients: OAuthClientRecord[] = [];
+  let auditEvents: AuditEventRecord[] = [];
+  let broadcastMessages: BroadcastMessage[] = [];
 
   try {
-    const tq = isAdmin
-      ? query(collection(db, tenantsPath), limit(50))
-      : query(collection(db, tenantsPath), where('ownerUid', '==', user.uid), limit(50));
-    const tSnap = await getDocs(tq);
+    const tSnap = await getDocs(query(collection(db, tenantsPath), limit(100)));
     tenants = tSnap.docs.map((d) => {
       const v = d.data();
       return {
@@ -193,7 +291,7 @@ export async function fetchFirestoreWorkspace(user: User, isAdmin: boolean) {
         status: (v.status as Tenant['status']) || 'active',
         pqcProfile: (v.pqcProfile as Tenant['pqcProfile']) || 'hybrid_x25519_mlkem768',
         rateLimitRpm: Number(v.rateLimitRpm || 600),
-        createdAtIso: new Date().toISOString(),
+        createdAtIso: toIsoString(v.createdAt),
       };
     });
   } catch (error) {
@@ -201,10 +299,7 @@ export async function fetchFirestoreWorkspace(user: User, isAdmin: boolean) {
   }
 
   try {
-    const sq = isAdmin
-      ? query(collection(db, servicesPath), limit(50))
-      : query(collection(db, servicesPath), where('ownerUid', '==', user.uid), limit(50));
-    const sSnap = await getDocs(sq);
+    const sSnap = await getDocs(query(collection(db, servicesPath), limit(100)));
     services = sSnap.docs.map((d) => {
       const v = d.data();
       const slugVal = String(v.slug || d.id);
@@ -212,6 +307,8 @@ export async function fetchFirestoreWorkspace(user: User, isAdmin: boolean) {
       const rpmVal = Number(v.rateLimitRpm || 300);
       const oauthVal = Boolean(v.oauthRequired);
       const parsedRoutes = Array.isArray(v.routes) ? (v.routes as GatewayService['routes']) : [];
+      const matchingTenant = tenants.find((t) => t.id === tenantIdVal);
+      const tenantSlug = matchingTenant?.slug || tenantIdVal.replace(/^ten_/, '') || 'default';
       return {
         id: String(v.id || d.id),
         tenantId: tenantIdVal,
@@ -229,9 +326,9 @@ export async function fetchFirestoreWorkspace(user: User, isAdmin: boolean) {
         meshMtlsEnabled: Boolean(v.meshMtlsEnabled),
         oauthRequired: oauthVal,
         pqcCipherSuite: String(v.pqcCipherSuite || 'X25519MLKEM768'),
-        canaryWeightPercent: 10,
+        canaryWeightPercent: 0,
         ...createDefaultGraviteeApiFields(
-          tenantIdVal.replace(/^ten_/, ''),
+          tenantSlug,
           slugVal,
           rpmVal,
           oauthVal,
@@ -240,17 +337,19 @@ export async function fetchFirestoreWorkspace(user: User, isAdmin: boolean) {
         upstreamNodes: [
           {
             id: `${d.id}_node_1`,
-            host: String(v.upstreamBaseUrl || 'api.internal.mesh').replace(/^https?:\/\//, '').split('/')[0],
+            host: String(v.upstreamBaseUrl || 'api.internal.mesh')
+              .replace(/^https?:\/\//, '')
+              .split('/')[0],
             port: 8443,
-            weight: 3,
-            activeConnections: 18,
+            weight: 1,
+            activeConnections: 0,
             healthy: true,
             region: 'ap-southeast-1',
-            spiffeId: `spiffe://aegisgate.mesh/ns/${tenantIdVal}/sa/${slugVal}`,
+            spiffeId: `spiffe://aegisgate.mesh/ns/${tenantSlug}/sa/${slugVal}`,
           },
         ],
         routes: parsedRoutes,
-        createdAtIso: new Date().toISOString(),
+        createdAtIso: toIsoString(v.createdAt),
       };
     });
   } catch (error) {
@@ -258,10 +357,7 @@ export async function fetchFirestoreWorkspace(user: User, isAdmin: boolean) {
   }
 
   try {
-    const oq = isAdmin
-      ? query(collection(db, oauthPath), limit(50))
-      : query(collection(db, oauthPath), where('ownerUid', '==', user.uid), limit(50));
-    const oSnap = await getDocs(oq);
+    const oSnap = await getDocs(query(collection(db, oauthPath), limit(100)));
     oauthClients = oSnap.docs.map((d) => {
       const v = d.data();
       return {
@@ -271,17 +367,60 @@ export async function fetchFirestoreWorkspace(user: User, isAdmin: boolean) {
         name: String(v.name || 'OAuth Client'),
         clientIdPublic: String(v.clientIdPublic || ''),
         secretPrefix: String(v.secretPrefix || 'ag_sec_****'),
-        grantTypes: Array.isArray(v.grantTypes) ? (v.grantTypes as string[]) : ['client_credentials'],
+        grantTypes: Array.isArray(v.grantTypes)
+          ? (v.grantTypes as string[])
+          : ['client_credentials'],
         scopes: Array.isArray(v.scopes) ? (v.scopes as string[]) : ['api:read'],
         status: (v.status as OAuthClientRecord['status']) || 'active',
-        createdAtIso: new Date().toISOString(),
+        createdAtIso: toIsoString(v.createdAt),
       };
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, oauthPath);
   }
 
-  return { tenants, services, oauthClients };
+  try {
+    const aSnap = await getDocs(
+      query(collection(db, auditPath), orderBy('createdAt', 'desc'), limit(100))
+    );
+    auditEvents = aSnap.docs.map((d) => {
+      const v = d.data();
+      return {
+        id: String(v.id || d.id),
+        apiId: typeof v.apiId === 'string' && v.apiId ? v.apiId : undefined,
+        apiName: typeof v.apiName === 'string' && v.apiName ? v.apiName : undefined,
+        actor: String(v.actor || ''),
+        event: String(v.event || 'EVENT'),
+        category: (v.category as AuditEventRecord['category']) || 'PROXY',
+        environment: (v.environment as AuditEventRecord['environment']) || 'prod',
+        timestamp: String(v.timestamp || toIsoString(v.createdAt)),
+        detail: String(v.detail || ''),
+      };
+    });
+  } catch {
+    auditEvents = [];
+  }
+
+  try {
+    const bSnap = await getDocs(
+      query(collection(db, broadcastPath), orderBy('createdAt', 'desc'), limit(50))
+    );
+    broadcastMessages = bSnap.docs.map((d) => {
+      const v = d.data();
+      return {
+        id: String(v.id || d.id),
+        title: String(v.title || ''),
+        channel: (v.channel as BroadcastMessage['channel']) || 'PORTAL_NOTIFICATION',
+        audience: String(v.audience || 'All Developers'),
+        body: String(v.body || ''),
+        sentAt: String(v.sentAt || toIsoString(v.createdAt)),
+      };
+    });
+  } catch {
+    broadcastMessages = [];
+  }
+
+  return { tenants, services, oauthClients, auditEvents, broadcastMessages };
 }
 
 export async function saveTenantToFirestore(tenant: Tenant, user: User) {
@@ -301,6 +440,18 @@ export async function saveTenantToFirestore(tenant: Tenant, user: User) {
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateTenantPqcInFirestore(tenantId: string, pqcProfile: PqcProfile) {
+  const path = `tenants/${tenantId}`;
+  try {
+    await updateDoc(doc(db, 'tenants', tenantId), {
+      pqcProfile,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -353,6 +504,9 @@ export async function updateServicePolicyInFirestore(
   patch: Partial<
     Pick<
       GatewayService,
+      | 'name'
+      | 'version'
+      | 'description'
       | 'status'
       | 'loadBalancerAlgo'
       | 'rateLimitRpm'
@@ -399,6 +553,55 @@ export async function saveOAuthClientToFirestore(client: OAuthClientRecord, user
       status: client.status,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function revokeOAuthClientInFirestore(clientId: string) {
+  const path = `oauthClients/${clientId}`;
+  try {
+    await updateDoc(doc(db, 'oauthClients', clientId), {
+      status: 'revoked',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function saveAuditEventToFirestore(event: AuditEventRecord) {
+  const path = `auditEvents/${event.id}`;
+  try {
+    await setDoc(doc(db, 'auditEvents', event.id), {
+      id: event.id.slice(0, 64),
+      apiId: (event.apiId || '').slice(0, 64),
+      apiName: (event.apiName || '').slice(0, 120),
+      actor: event.actor.slice(0, 200),
+      event: event.event.slice(0, 80),
+      category: event.category,
+      environment: event.environment,
+      timestamp: event.timestamp.slice(0, 40),
+      detail: event.detail.slice(0, 500),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function saveBroadcastMessageToFirestore(msg: BroadcastMessage) {
+  const path = `broadcastMessages/${msg.id}`;
+  try {
+    await setDoc(doc(db, 'broadcastMessages', msg.id), {
+      id: msg.id.slice(0, 64),
+      title: msg.title.slice(0, 160),
+      channel: msg.channel,
+      audience: msg.audience.slice(0, 120),
+      body: msg.body.slice(0, 2000),
+      sentAt: msg.sentAt.slice(0, 40),
+      createdAt: serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);

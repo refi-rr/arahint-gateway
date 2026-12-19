@@ -12,8 +12,28 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+    function isPasswordProvider() {
+      return isSignedIn() && request.auth.token.firebase.sign_in_provider == 'password';
+    }
+
+    // Google SSO users are strictly Read-Only viewers across the control plane
+    function isGoogleReadOnly() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.firebase.sign_in_provider == 'google.com';
+    }
+
+    function isAdmin() {
+      return isPasswordProvider()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function canReadWorkspace() {
+      return isAdmin() || isGoogleReadOnly();
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
     }
 
     function isValidId(id) {
@@ -32,28 +52,21 @@ service cloud.firestore {
       return resource.data;
     }
 
-    function isBootstrappedAdmin() {
-      return isVerified() && request.auth.token.email == 'refito.backup002@gmail.com';
-    }
-
-    function isAdmin() {
-      return isBootstrappedAdmin() || (
-        isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
-    }
-
-    function isOwner(uid) {
-      return isSignedIn() && request.auth.uid == uid;
-    }
-
     // Validation Blueprints (Pillar 2)
+    function isValidBootstrapState(data) {
+      return data.keys().hasAll(['initialized', 'initializedAt'])
+        && data.keys().hasOnly(['initialized', 'initializedAt'])
+        && data.initialized == true
+        && data.initializedAt is timestamp;
+    }
+
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'tenantId', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'tenantId', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
-        && data.role in ['tenant', 'admin']
+        && data.role in ['readonly', 'admin']
         && isValidId(data.tenantId) && data.tenantId.size() <= 64
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -141,19 +154,93 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    // Users collection (PII isolated)
+    function isValidAuditEvent(data) {
+      return data.keys().hasAll([
+          'id', 'apiId', 'apiName', 'actor', 'event', 'category', 'environment', 'timestamp', 'detail', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'apiId', 'apiName', 'actor', 'event', 'category', 'environment', 'timestamp', 'detail', 'createdAt'
+        ])
+        && isValidId(data.id) && data.id.size() <= 64
+        && data.apiId is string && data.apiId.size() <= 64
+        && data.apiName is string && data.apiName.size() <= 120
+        && data.actor is string && data.actor.size() >= 1 && data.actor.size() <= 200
+        && data.event is string && data.event.size() >= 1 && data.event.size() <= 80
+        && data.category in ['PROXY', 'PLAN', 'SECURITY', 'DEPLOYMENT', 'PORTAL']
+        && data.environment in ['prod', 'staging', 'dev']
+        && data.timestamp is string && data.timestamp.size() >= 1 && data.timestamp.size() <= 40
+        && data.detail is string && data.detail.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBroadcastMessage(data) {
+      return data.keys().hasAll(['id', 'title', 'channel', 'audience', 'body', 'sentAt', 'createdAt'])
+        && data.keys().hasOnly(['id', 'title', 'channel', 'audience', 'body', 'sentAt', 'createdAt'])
+        && isValidId(data.id) && data.id.size() <= 64
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.channel in ['PORTAL_NOTIFICATION', 'WEBHOOK', 'EMAIL']
+        && data.audience is string && data.audience.size() >= 1 && data.audience.size() <= 120
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 2000
+        && data.sentAt is string && data.sentAt.size() >= 1 && data.sentAt.size() <= 40
+        && data.createdAt is timestamp;
+    }
+
+    // One-time Admin Bootstrap Lock (zero PII: only initialized + initializedAt)
+    match /system/bootstrap {
+      allow get: if true;
+      allow list: if false;
+      allow create: if isPasswordProvider()
+        && !exists(/databases/$(database)/documents/system/bootstrap)
+        && existsAfter(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && isValidBootstrapState(incoming())
+        && incoming().initializedAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Admins registry (password-authenticated platform administrators only)
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isPasswordProvider()
+        && isValidId(userId)
+        && isValidAdminRecord(incoming())
+        && incoming().grantedAt == request.time
+        && (
+          isAdmin() || (
+            userId == request.auth.uid
+            && !exists(/databases/$(database)/documents/system/bootstrap)
+            && existsAfter(/databases/$(database)/documents/system/bootstrap)
+          )
+        );
+      allow update: if isValidId(userId)
+        && isValidAdminRecord(incoming())
+        && incoming().grantedAt == existing().grantedAt
+        && isAdmin();
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Users collection (PII isolated to owner or admin)
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isVerified()
+      allow create: if isSignedIn()
         && isValidId(userId)
         && isValidUserProfile(incoming())
         && incoming().uid == request.auth.uid
         && userId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (incoming().role == 'tenant' || isBootstrappedAdmin());
-      allow update: if isVerified()
+        && (
+          (isGoogleReadOnly() && incoming().role == 'readonly')
+          || (
+            isPasswordProvider()
+            && incoming().role == 'admin'
+            && !exists(/databases/$(database)/documents/system/bootstrap)
+            && existsAfter(/databases/$(database)/documents/admins/$(request.auth.uid))
+          )
+          || isAdmin()
+        );
+      allow update: if isSignedIn()
         && isValidId(userId)
         && isValidUserProfile(incoming())
         && incoming().uid == existing().uid
@@ -169,109 +256,63 @@ service cloud.firestore {
       allow delete: if isValidId(userId) && isAdmin();
     }
 
-    // Admins registry
-    match /admins/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isAdmin();
-      allow create: if isVerified()
-        && isValidId(userId)
-        && isValidAdminRecord(incoming())
-        && incoming().grantedAt == request.time
-        && isAdmin();
-      allow update: if isVerified()
-        && isValidId(userId)
-        && isValidAdminRecord(incoming())
-        && incoming().grantedAt == existing().grantedAt
-        && isAdmin();
-      allow delete: if isValidId(userId) && isAdmin();
-    }
-
-    // Tenants collection
+    // Tenants collection: Admin full control; Google SSO strictly Read-Only
     match /tenants/{tenantId} {
-      allow get: if isValidId(tenantId) && (isAdmin() || (isSignedIn() && existing().ownerUid == request.auth.uid));
-      allow list: if isAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerified()
+      allow get: if isValidId(tenantId) && canReadWorkspace();
+      allow list: if canReadWorkspace();
+      allow create: if isAdmin()
         && isValidId(tenantId)
         && isValidTenant(incoming())
         && incoming().id == tenantId
         && incoming().ownerUid == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerified()
+      allow update: if isAdmin()
         && isValidId(tenantId)
         && isValidTenant(incoming())
         && incoming().id == existing().id
         && incoming().ownerUid == existing().ownerUid
         && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          isAdmin() || (
-            existing().ownerUid == request.auth.uid
-            && existing().status != 'suspended'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'pqcProfile', 'rateLimitRpm', 'updatedAt'])
-          )
-        );
+        && incoming().updatedAt == request.time;
       allow delete: if isValidId(tenantId) && isAdmin();
     }
 
-    // Registered Backend Services (OpenAPI auto-mapped)
+    // Registered Backend Services: Admin full control; Google SSO strictly Read-Only
     match /services/{serviceId} {
-      allow get: if isValidId(serviceId) && (isAdmin() || (isSignedIn() && existing().ownerUid == request.auth.uid));
-      allow list: if isAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerified()
+      allow get: if isValidId(serviceId) && canReadWorkspace();
+      allow list: if canReadWorkspace();
+      allow create: if isAdmin()
         && isValidId(serviceId)
         && isValidGatewayService(incoming())
         && incoming().id == serviceId
         && incoming().ownerUid == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/tenants/$(incoming().tenantId))
-        && (
-          isAdmin() ||
-          get(/databases/$(database)/documents/tenants/$(incoming().tenantId)).data.ownerUid == request.auth.uid
-        );
-      allow update: if isVerified()
+        && exists(/databases/$(database)/documents/tenants/$(incoming().tenantId));
+      allow update: if isAdmin()
         && isValidId(serviceId)
         && isValidGatewayService(incoming())
         && incoming().id == existing().id
         && incoming().tenantId == existing().tenantId
         && incoming().ownerUid == existing().ownerUid
         && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          isAdmin() || (
-            existing().ownerUid == request.auth.uid
-            && existing().status != 'deprecated'
-            && (
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'name', 'version', 'description', 'upstreamBaseUrl', 'status',
-                'loadBalancerAlgo', 'rateLimitRpm', 'rateLimitBurst',
-                'converterMode', 'meshMtlsEnabled', 'oauthRequired',
-                'pqcCipherSuite', 'routeCount', 'routes', 'updatedAt'
-              ])
-            )
-          )
-        );
-      allow delete: if isValidId(serviceId) && (isAdmin() || (isVerified() && existing().ownerUid == request.auth.uid));
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(serviceId) && isAdmin();
     }
 
-    // OAuth2 Clients
+    // OAuth2 Clients metadata (no plaintext secrets): Admin full control; Google SSO strictly Read-Only
     match /oauthClients/{clientId} {
-      allow get: if isValidId(clientId) && (isAdmin() || (isSignedIn() && existing().ownerUid == request.auth.uid));
-      allow list: if isAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerified()
+      allow get: if isValidId(clientId) && canReadWorkspace();
+      allow list: if canReadWorkspace();
+      allow create: if isAdmin()
         && isValidId(clientId)
         && isValidOAuthClient(incoming())
         && incoming().id == clientId
         && incoming().ownerUid == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/tenants/$(incoming().tenantId))
-        && (
-          isAdmin() ||
-          get(/databases/$(database)/documents/tenants/$(incoming().tenantId)).data.ownerUid == request.auth.uid
-        );
-      allow update: if isVerified()
+        && exists(/databases/$(database)/documents/tenants/$(incoming().tenantId));
+      allow update: if isAdmin()
         && isValidId(clientId)
         && isValidOAuthClient(incoming())
         && incoming().id == existing().id
@@ -280,15 +321,32 @@ service cloud.firestore {
         && incoming().clientIdPublic == existing().clientIdPublic
         && incoming().secretPrefix == existing().secretPrefix
         && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          isAdmin() || (
-            existing().ownerUid == request.auth.uid
-            && existing().status != 'revoked'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'scopes', 'status', 'updatedAt'])
-          )
-        );
-      allow delete: if isValidId(clientId) && (isAdmin() || (isVerified() && existing().ownerUid == request.auth.uid));
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(clientId) && isAdmin();
+    }
+
+    // Immutable Admin Audit Events: Admin append-only; Google SSO strictly Read-Only
+    match /auditEvents/{eventId} {
+      allow get: if isValidId(eventId) && canReadWorkspace();
+      allow list: if canReadWorkspace();
+      allow create: if isAdmin()
+        && isValidId(eventId)
+        && isValidAuditEvent(incoming())
+        && incoming().id == eventId
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Portal Broadcast Messages: Admin full control; Google SSO strictly Read-Only
+    match /broadcastMessages/{messageId} {
+      allow get: if isValidId(messageId) && canReadWorkspace();
+      allow list: if canReadWorkspace();
+      allow create: if isAdmin()
+        && isValidId(messageId)
+        && isValidBroadcastMessage(incoming())
+        && incoming().id == messageId
+        && incoming().createdAt == request.time;
+      allow update, delete: if isValidId(messageId) && isAdmin();
     }
   }
 }

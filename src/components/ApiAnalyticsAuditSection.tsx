@@ -32,6 +32,7 @@ interface ApiAnalyticsAuditSectionProps {
   api: GatewayService;
   logs: GatewayLogEntry[];
   auditEvents: AuditEventRecord[];
+  readOnly?: boolean;
   onUpdateApi: (
     apiId: string,
     updater: (curr: GatewayService) => GatewayService,
@@ -77,6 +78,7 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
   api,
   logs,
   auditEvents,
+  readOnly = false,
   onUpdateApi,
   onRollbackRevision,
 }) => {
@@ -125,17 +127,18 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
     const avgLatency =
       total > 0
         ? (apiLogs.reduce((acc, l) => acc + l.latencyMs, 0) / total).toFixed(1)
-        : '2.4';
+        : '—';
     const sortedLat = [...apiLogs].map((l) => l.latencyMs).sort((a, b) => a - b);
     const p95 =
       sortedLat.length > 0
         ? sortedLat[Math.min(sortedLat.length - 1, Math.floor(sortedLat.length * 0.95))].toFixed(1)
-        : '4.1';
+        : '—';
     return { total, count2xx, count4xx, count5xx, avgLatency, p95 };
   }, [apiLogs]);
 
   const handleAddPathMapping = (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     const cleaned = newPathMapping.trim();
     if (!cleaned) return;
     const normalized = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
@@ -200,7 +203,7 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
   };
 
   if (mode === 'analytics_overview') {
-    const pct2xx = metrics.total > 0 ? Math.round((metrics.count2xx / metrics.total) * 100) : 100;
+    const pct2xx = metrics.total > 0 ? Math.round((metrics.count2xx / metrics.total) * 100) : 0;
     const pct4xx = metrics.total > 0 ? Math.round((metrics.count4xx / metrics.total) * 100) : 0;
     const pct5xx = metrics.total > 0 ? Math.round((metrics.count5xx / metrics.total) * 100) : 0;
 
@@ -223,11 +226,13 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
               Avg / P95 Edge Latency
             </p>
             <p className="mt-2 text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-              {metrics.avgLatency}ms{' '}
-              <span className="text-sm font-normal text-slate-500">/ {metrics.p95}ms</span>
+              {metrics.avgLatency === '—' ? '—' : `${metrics.avgLatency}ms`}{' '}
+              <span className="text-sm font-normal text-slate-500">
+                / {metrics.p95 === '—' ? '—' : `${metrics.p95}ms`}
+              </span>
             </p>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Live gateway response timing
+              {metrics.total > 0 ? 'Live gateway response timing' : 'No traffic recorded yet'}
             </p>
           </div>
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
@@ -235,7 +240,7 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
               2xx Success Rate
             </p>
             <p className="mt-2 text-2xl font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
-              {pct2xx}%
+              {metrics.total > 0 ? `${pct2xx}%` : '—'}
             </p>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               {metrics.count4xx} 4xx · {metrics.count5xx} 5xx
@@ -452,23 +457,25 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
           </p>
         </div>
 
-        <form onSubmit={handleAddPathMapping} className="flex flex-wrap gap-2">
-          <input
-            type="text"
-            value={newPathMapping}
-            onChange={(e) => setNewPathMapping(e.target.value)}
-            placeholder="/v1/payments/:paymentId/refund"
-            aria-label="New analytics path mapping"
-            className="flex-1 min-w-[240px] px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-          />
-          <button
-            type="submit"
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Add Path Mapping
-          </button>
-        </form>
+        {!readOnly && (
+          <form onSubmit={handleAddPathMapping} className="flex flex-wrap gap-2">
+            <input
+              type="text"
+              value={newPathMapping}
+              onChange={(e) => setNewPathMapping(e.target.value)}
+              placeholder="/v1/payments/:paymentId/refund"
+              aria-label="New analytics path mapping"
+              className="flex-1 min-w-[240px] px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+            />
+            <button
+              type="submit"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add Path Mapping
+            </button>
+          </form>
+        )}
 
         <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
           {api.pathMappings.length === 0 ? (
@@ -482,14 +489,16 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
                 className="px-4 py-3 flex items-center justify-between gap-3 text-xs"
               >
                 <span className="font-mono text-slate-800 dark:text-slate-200">{mapping}</span>
-                <button
-                  type="button"
-                  onClick={() => handleRemovePathMapping(mapping)}
-                  aria-label={`Remove path mapping ${mapping}`}
-                  className="p-1.5 rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                {!readOnly && (
+                  <button
+                    type="button"
+                    onClick={() => handleRemovePathMapping(mapping)}
+                    aria-label={`Remove path mapping ${mapping}`}
+                    className="p-1.5 rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             ))
           )}
@@ -511,75 +520,77 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
             </p>
           </div>
 
-          <form
-            onSubmit={handleAddAlert}
-            className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 rounded-lg p-4"
-          >
-            <div className="md:col-span-4">
-              <label htmlFor="alert-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Alert Name
-              </label>
-              <input
-                id="alert-name"
-                type="text"
-                value={alertName}
-                onChange={(e) => setAlertName(e.target.value)}
-                placeholder="e.g. P95 Latency Breach"
-                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-              />
-            </div>
-            <div className="md:col-span-3">
-              <label htmlFor="alert-metric" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Metric
-              </label>
-              <select
-                id="alert-metric"
-                value={alertMetric}
-                onChange={(e) => setAlertMetric(e.target.value as AlertRule['metric'])}
-                className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-              >
-                <option value="LATENCY_P95_MS">P95 Latency (ms)</option>
-                <option value="ERROR_RATE_5XX">5xx Error Rate</option>
-                <option value="RATE_LIMIT_429">429 Rate Limit Hits</option>
-                <option value="UPSTREAM_DOWN">Upstream Unhealthy</option>
-              </select>
-            </div>
-            <div className="md:col-span-2">
-              <label htmlFor="alert-threshold" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Condition
-              </label>
-              <input
-                id="alert-threshold"
-                type="text"
-                value={alertThreshold}
-                onChange={(e) => setAlertThreshold(e.target.value)}
-                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-              />
-            </div>
-            <div className="md:col-span-2">
-              <label htmlFor="alert-channel" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Channel
-              </label>
-              <select
-                id="alert-channel"
-                value={alertChannel}
-                onChange={(e) => setAlertChannel(e.target.value as AlertRule['channel'])}
-                className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-              >
-                <option value="Webhook">Webhook</option>
-                <option value="Slack">Slack</option>
-                <option value="Email">Email</option>
-              </select>
-            </div>
-            <div className="md:col-span-1">
-              <button
-                type="submit"
-                className="w-full px-3 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors"
-              >
-                Add
-              </button>
-            </div>
-          </form>
+          {!readOnly && (
+            <form
+              onSubmit={handleAddAlert}
+              className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 rounded-lg p-4"
+            >
+              <div className="md:col-span-4">
+                <label htmlFor="alert-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Alert Name
+                </label>
+                <input
+                  id="alert-name"
+                  type="text"
+                  value={alertName}
+                  onChange={(e) => setAlertName(e.target.value)}
+                  placeholder="e.g. P95 Latency Breach"
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-3">
+                <label htmlFor="alert-metric" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Metric
+                </label>
+                <select
+                  id="alert-metric"
+                  value={alertMetric}
+                  onChange={(e) => setAlertMetric(e.target.value as AlertRule['metric'])}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                >
+                  <option value="LATENCY_P95_MS">P95 Latency (ms)</option>
+                  <option value="ERROR_RATE_5XX">5xx Error Rate</option>
+                  <option value="RATE_LIMIT_429">429 Rate Limit Hits</option>
+                  <option value="UPSTREAM_DOWN">Upstream Unhealthy</option>
+                </select>
+              </div>
+              <div className="md:col-span-2">
+                <label htmlFor="alert-threshold" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Condition
+                </label>
+                <input
+                  id="alert-threshold"
+                  type="text"
+                  value={alertThreshold}
+                  onChange={(e) => setAlertThreshold(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <label htmlFor="alert-channel" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Channel
+                </label>
+                <select
+                  id="alert-channel"
+                  value={alertChannel}
+                  onChange={(e) => setAlertChannel(e.target.value as AlertRule['channel'])}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                >
+                  <option value="Webhook">Webhook</option>
+                  <option value="Slack">Slack</option>
+                  <option value="Email">Email</option>
+                </select>
+              </div>
+              <div className="md:col-span-1">
+                <button
+                  type="submit"
+                  className="w-full px-3 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors"
+                >
+                  Add
+                </button>
+              </div>
+            </form>
+          )}
 
           <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
             <table className="w-full text-left border-collapse">
@@ -590,52 +601,63 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
                   <th className="py-3 px-4">Threshold</th>
                   <th className="py-3 px-4">Channel</th>
                   <th className="py-3 px-4">Enabled</th>
-                  <th className="py-3 px-4 text-right">Actions</th>
+                  {!readOnly && <th className="py-3 px-4 text-right">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
-                {api.alerts.map((rule) => (
-                  <tr key={rule.id}>
-                    <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100">
-                      {rule.name}
-                    </td>
-                    <td className="py-3 px-4 font-mono text-slate-600 dark:text-slate-400">
-                      {rule.metric}
-                    </td>
-                    <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-300">
-                      {rule.threshold}
-                    </td>
-                    <td className="py-3 px-4 text-slate-700 dark:text-slate-300">{rule.channel}</td>
-                    <td className="py-3 px-4">
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={rule.enabled}
-                        aria-label={`Toggle alert ${rule.name}`}
-                        onClick={() => handleToggleAlert(rule.id)}
-                        className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
-                          rule.enabled ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
-                        }`}
-                      >
-                        <span
-                          className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
-                            rule.enabled ? 'translate-x-4' : 'translate-x-0'
-                          }`}
-                        />
-                      </button>
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteAlert(rule.id)}
-                        aria-label={`Delete alert ${rule.name}`}
-                        className="p-1.5 rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                {api.alerts.length === 0 ? (
+                  <tr>
+                    <td colSpan={readOnly ? 5 : 6} className="py-8 px-4 text-center text-slate-500 dark:text-slate-400">
+                      No alert rules configured for this API yet.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  api.alerts.map((rule) => (
+                    <tr key={rule.id}>
+                      <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100">
+                        {rule.name}
+                      </td>
+                      <td className="py-3 px-4 font-mono text-slate-600 dark:text-slate-400">
+                        {rule.metric}
+                      </td>
+                      <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-300">
+                        {rule.threshold}
+                      </td>
+                      <td className="py-3 px-4 text-slate-700 dark:text-slate-300">{rule.channel}</td>
+                      <td className="py-3 px-4">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={rule.enabled}
+                          aria-label={`Toggle alert ${rule.name}`}
+                          disabled={readOnly}
+                          onClick={() => !readOnly && handleToggleAlert(rule.id)}
+                          className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
+                            rule.enabled ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
+                          }`}
+                        >
+                          <span
+                            className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
+                              rule.enabled ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </td>
+                      {!readOnly && (
+                        <td className="py-3 px-4 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteAlert(rule.id)}
+                            aria-label={`Delete alert ${rule.name}`}
+                            className="p-1.5 rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -645,29 +667,15 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
   }
 
   if (mode === 'audit_history') {
-    const revisions = [
-      {
-        rev: `v${api.version} (rev-4)`,
-        deployedAt: 'Today, 09:42 UTC',
-        author: 'admin@aegisgate.io',
-        summary: `Active config — ${api.entrypoints.filter((e) => e.enabled).length} entrypoints, ${api.plans.length} plans, ${api.pqcCipherSuite}`,
-        current: true,
-      },
-      {
-        rev: `v${api.version} (rev-3)`,
-        deployedAt: 'Yesterday, 18:15 UTC',
-        author: 'ci-runner@github-actions',
-        summary: 'Enabled Dead Letter exponential backoff & SPIFFE mTLS peer verification',
-        current: false,
-      },
-      {
-        rev: `v${api.version} (rev-2)`,
-        deployedAt: '2 days ago',
-        author: 'admin@aegisgate.io',
-        summary: 'Imported OpenAPI 3.1 route tree and published OAuth2 Enterprise plan',
-        current: false,
-      },
-    ];
+    const deploymentEvents = apiAudits.filter((ev) => ev.category === 'DEPLOYMENT');
+    const revisions = deploymentEvents.map((ev, idx) => ({
+      id: ev.id,
+      rev: `v${api.version} (rev-${deploymentEvents.length - idx})`,
+      deployedAt: ev.timestamp,
+      author: ev.actor,
+      summary: ev.detail,
+      current: idx === 0,
+    }));
 
     return (
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
@@ -678,44 +686,50 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
               Deployment History &amp; Rollback
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Immutable Pingora configuration snapshots stored per API revision.
+              Immutable Pingora configuration snapshots recorded from live deployments.
             </p>
           </div>
         </div>
         <div className="divide-y divide-slate-200 dark:divide-slate-800">
-          {revisions.map((item) => (
-            <div
-              key={item.rev}
-              className="px-6 py-4 flex flex-wrap items-center justify-between gap-4"
-            >
-              <div className="space-y-1">
-                <div className="flex items-center gap-2.5">
-                  <span className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    {item.rev}
-                  </span>
-                  {item.current && (
-                    <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                      Current Live Revision
+          {revisions.length === 0 ? (
+            <p className="px-6 py-10 text-xs text-center text-slate-500 dark:text-slate-400">
+              No deployment revisions recorded for {api.name} yet.
+            </p>
+          ) : (
+            revisions.map((item) => (
+              <div
+                key={item.id}
+                className="px-6 py-4 flex flex-wrap items-center justify-between gap-4"
+              >
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2.5">
+                    <span className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      {item.rev}
                     </span>
-                  )}
+                    {item.current && (
+                      <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        Current Live Revision
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">{item.summary}</p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-500">
+                    {item.deployedAt} · {item.author}
+                  </p>
                 </div>
-                <p className="text-xs text-slate-600 dark:text-slate-400">{item.summary}</p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-500">
-                  {item.deployedAt} · {item.author}
-                </p>
+                {!item.current && !readOnly && (
+                  <button
+                    type="button"
+                    onClick={() => onRollbackRevision(api.id, item.rev)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Rollback to {item.rev}
+                  </button>
+                )}
               </div>
-              {!item.current && (
-                <button
-                  type="button"
-                  onClick={() => onRollbackRevision(api.id, item.rev)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Rollback to {item.rev}
-                </button>
-              )}
-            </div>
-          ))}
+            ))
+          )}
         </div>
       </section>
     );
@@ -739,20 +753,26 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
           </div>
         </div>
         <div className="divide-y divide-slate-200 dark:divide-slate-800">
-          {lifecycleEvents.map((ev) => (
-            <div key={ev.id} className="px-6 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="space-y-0.5">
-                <p className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                  {ev.event}
-                </p>
-                <p className="text-slate-600 dark:text-slate-400">{ev.detail}</p>
+          {lifecycleEvents.length === 0 ? (
+            <p className="px-6 py-10 text-xs text-center text-slate-500 dark:text-slate-400">
+              No lifecycle events recorded yet for {api.name}.
+            </p>
+          ) : (
+            lifecycleEvents.map((ev) => (
+              <div key={ev.id} className="px-6 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="space-y-0.5">
+                  <p className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                    {ev.event}
+                  </p>
+                  <p className="text-slate-600 dark:text-slate-400">{ev.detail}</p>
+                </div>
+                <div className="text-right text-slate-500 dark:text-slate-400 font-mono">
+                  <div>{ev.timestamp}</div>
+                  <div>{ev.actor}</div>
+                </div>
               </div>
-              <div className="text-right text-slate-500 dark:text-slate-400 font-mono">
-                <div>{ev.timestamp}</div>
-                <div>{ev.actor}</div>
-              </div>
-            </div>
-          ))}
+            ))
+          )}
         </div>
       </section>
     );
@@ -794,12 +814,14 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
                 role="switch"
                 aria-checked={hook.enabled}
                 aria-label={`Toggle ${hook.name}`}
+                disabled={readOnly}
                 onClick={() =>
+                  !readOnly &&
                   setNotificationHooks((prev) =>
                     prev.map((h) => (h.id === hook.id ? { ...h, enabled: !h.enabled } : h))
                   )
                 }
-                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
                   hook.enabled ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
                 }`}
               >
@@ -847,26 +869,34 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
-            {apiAudits.map((ev) => (
-              <tr key={ev.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                <td className="py-3 px-6 font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                  <span className="inline-flex items-center gap-1.5">
-                    <Clock className="w-3 h-3" />
-                    {ev.timestamp}
-                  </span>
+            {apiAudits.length === 0 ? (
+              <tr>
+                <td colSpan={5} className="py-10 px-6 text-center text-slate-500 dark:text-slate-400">
+                  No audit events recorded yet for this API.
                 </td>
-                <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                  {ev.actor}
-                </td>
-                <td className="py-3 px-4 font-mono font-semibold text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
-                  {ev.event}
-                </td>
-                <td className="py-3 px-4 text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                  {ev.category}
-                </td>
-                <td className="py-3 px-6 text-slate-700 dark:text-slate-300">{ev.detail}</td>
               </tr>
-            ))}
+            ) : (
+              apiAudits.map((ev) => (
+                <tr key={ev.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                  <td className="py-3 px-6 font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Clock className="w-3 h-3" />
+                      {ev.timestamp}
+                    </span>
+                  </td>
+                  <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                    {ev.actor}
+                  </td>
+                  <td className="py-3 px-4 font-mono font-semibold text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
+                    {ev.event}
+                  </td>
+                  <td className="py-3 px-4 text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                    {ev.category}
+                  </td>
+                  <td className="py-3 px-6 text-slate-700 dark:text-slate-300">{ev.detail}</td>
+                </tr>
+              ))
+            )}
           </tbody>
         </table>
       </div>

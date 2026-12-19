@@ -35,6 +35,7 @@ import {
 interface ProductionBaselineSectionProps {
   api: GatewayService;
   actorEmail?: string;
+  readOnly?: boolean;
   onUpdateApi: (
     apiId: string,
     updater: (curr: GatewayService) => GatewayService,
@@ -44,7 +45,8 @@ interface ProductionBaselineSectionProps {
 
 export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps> = ({
   api,
-  actorEmail = 'admin@aegisgate.io',
+  actorEmail = '',
+  readOnly = false,
   onUpdateApi,
 }) => {
   const activePolicy = useMemo(() => resolveProductionPolicy(api), [api]);
@@ -67,8 +69,8 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
   const [revokeIdentifier, setRevokeIdentifier] = useState('');
   const [revokeReason, setRevokeReason] = useState('User logout / offboarding');
 
-  // Maker-Checker Reviewer email (defaults to a second operator to allow testing four-eyes approval)
-  const [checkerEmail, setCheckerEmail] = useState('secops-reviewer@aegisgate.io');
+  // Maker-Checker Reviewer email
+  const [checkerEmail, setCheckerEmail] = useState('');
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
 
   // UU PDP PII Scrubbing live tester
@@ -88,10 +90,10 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
   }, [api.id, api.productionPolicy]);
 
   const attestationTestResult = useMemo(() => {
-    const pkg = draft.androidPackageNames[0] || 'id.finpay.mobile';
+    const pkg = draft.androidPackageNames[0] || 'com.example.mobile';
     const cert =
       draft.androidCertSha256Digests[0] || 'A1:B2:C3:D4:E5:F6:77:88:99:00:AA:BB:CC:DD:EE:FF';
-    const bundle = draft.iosBundleIds[0] || 'id.finpay.mobile.ios';
+    const bundle = draft.iosBundleIds[0] || 'com.example.mobile.ios';
     const team = draft.iosTeamId || '9A8B7C6D5E';
 
     const sampleMap: Record<typeof attestPreset, MobileAttestationInput> = {
@@ -158,6 +160,7 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
   const revokedTokens = api.revokedTokens || [];
 
   const handleStageMakerChecker = () => {
+    if (readOnly) return;
     if (dryRunDiffs.length === 0) {
       setFeedback({ kind: 'err', msg: 'No policy changes detected to stage.' });
       return;
@@ -189,6 +192,7 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
   };
 
   const handleApproveRevision = (rev: MakerCheckerRevision) => {
+    if (readOnly) return;
     const check = canApproveRevision(rev, checkerEmail);
     if (!check.allowed) {
       setFeedback({ kind: 'err', msg: check.reason || 'Approval denied.' });
@@ -214,6 +218,7 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
   };
 
   const handleRollbackRevision = (rev: MakerCheckerRevision) => {
+    if (readOnly) return;
     onUpdateApi(
       api.id,
       (curr) => ({
@@ -232,6 +237,7 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
   };
 
   const handleQuickToggleKillSwitch = () => {
+    if (readOnly) return;
     const nextVal = !activePolicy.killSwitchEnabled;
     onUpdateApi(
       api.id,
@@ -248,6 +254,7 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
 
   const handleAddRevocation = (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     const cleaned = revokeIdentifier.trim();
     if (!cleaned) return;
     const entry: RevokedTokenEntry = {
@@ -307,18 +314,20 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          data-testid="kill-switch-toggle-btn"
-          onClick={handleQuickToggleKillSwitch}
-          className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-            activePolicy.killSwitchEnabled
-              ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-              : 'bg-red-600 text-white hover:bg-red-700'
-          }`}
-        >
-          {activePolicy.killSwitchEnabled ? 'Restore Normal Traffic' : 'Activate Kill-Switch (503)'}
-        </button>
+        {!readOnly && (
+          <button
+            type="button"
+            data-testid="kill-switch-toggle-btn"
+            onClick={handleQuickToggleKillSwitch}
+            className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+              activePolicy.killSwitchEnabled
+                ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                : 'bg-red-600 text-white hover:bg-red-700'
+            }`}
+          >
+            {activePolicy.killSwitchEnabled ? 'Restore Normal Traffic' : 'Activate Kill-Switch (503)'}
+          </button>
+        )}
       </section>
 
       {/* 2. P0 + P1 Runtime Hardening, NAT-Safe Rate Limit, Resilience & Compliance Controls */}
@@ -957,15 +966,17 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
                 Dry-Run Diff Preview ({dryRunDiffs.length} pending change{dryRunDiffs.length === 1 ? '' : 's'})
               </span>
             </div>
-            <button
-              type="button"
-              data-testid="stage-maker-checker-btn"
-              onClick={handleStageMakerChecker}
-              disabled={dryRunDiffs.length === 0}
-              className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-45 transition-colors"
-            >
-              Stage for Maker-Checker Approval
-            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                data-testid="stage-maker-checker-btn"
+                onClick={handleStageMakerChecker}
+                disabled={dryRunDiffs.length === 0}
+                className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-45 transition-colors"
+              >
+                Stage for Maker-Checker Approval
+              </button>
+            )}
           </div>
 
           {dryRunDiffs.length > 0 ? (
@@ -1017,23 +1028,26 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <label htmlFor="checker-email" className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
-              Reviewer Identity:
-            </label>
-            <input
-              id="checker-email"
-              type="email"
-              value={checkerEmail}
-              onChange={(e) => setCheckerEmail(e.target.value)}
-              className="px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-            />
-          </div>
+          {!readOnly && (
+            <div className="flex items-center gap-2">
+              <label htmlFor="checker-email" className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                Reviewer Identity:
+              </label>
+              <input
+                id="checker-email"
+                type="email"
+                placeholder="reviewer@company.id"
+                value={checkerEmail}
+                onChange={(e) => setCheckerEmail(e.target.value)}
+                className="px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+              />
+            </div>
+          )}
         </div>
 
         {revisions.length === 0 ? (
           <p className="text-xs text-slate-500 dark:text-slate-400 py-3">
-            No revisions staged yet. Modify a P0/P1 setting above and click &quot;Stage for Maker-Checker Approval&quot;.
+            No revisions staged yet.
           </p>
         ) : (
           <div className="space-y-2.5">
@@ -1070,29 +1084,31 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
-                  {rev.status === 'PENDING_APPROVAL' && (
-                    <button
-                      type="button"
-                      data-testid={`approve-rev-${rev.revisionNumber}`}
-                      onClick={() => handleApproveRevision(rev)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors"
-                    >
-                      <ShieldCheck className="w-3.5 h-3.5" />
-                      Approve &amp; Apply
-                    </button>
-                  )}
-                  {rev.status === 'APPROVED' && (
-                    <button
-                      type="button"
-                      onClick={() => handleRollbackRevision(rev)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      Rollback Here
-                    </button>
-                  )}
-                </div>
+                {!readOnly && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    {rev.status === 'PENDING_APPROVAL' && (
+                      <button
+                        type="button"
+                        data-testid={`approve-rev-${rev.revisionNumber}`}
+                        onClick={() => handleApproveRevision(rev)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        Approve &amp; Apply
+                      </button>
+                    )}
+                    {rev.status === 'APPROVED' && (
+                      <button
+                        type="button"
+                        onClick={() => handleRollbackRevision(rev)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Rollback Here
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -1113,39 +1129,45 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
           </div>
         </div>
 
-        <form onSubmit={handleAddRevocation} className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
-          <select
-            aria-label="Revocation target type"
-            value={revokeType}
-            onChange={(e) => setRevokeType(e.target.value as 'jti' | 'sub')}
-            className="md:col-span-2 px-2.5 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-          >
-            <option value="jti">JWT jti</option>
-            <option value="sub">User sub</option>
-          </select>
-          <input
-            type="text"
-            placeholder="e.g. jti_992104ab or usr_offboarded_42"
-            value={revokeIdentifier}
-            onChange={(e) => setRevokeIdentifier(e.target.value)}
-            className="md:col-span-4 px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-          />
-          <input
-            type="text"
-            placeholder="Reason (logout / offboarding / compromised)"
-            value={revokeReason}
-            onChange={(e) => setRevokeReason(e.target.value)}
-            className="md:col-span-4 px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-          />
-          <button
-            type="submit"
-            className="md:col-span-2 px-3 py-2 text-xs font-semibold rounded-lg bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:opacity-90 transition-opacity"
-          >
-            Revoke Now
-          </button>
-        </form>
+        {!readOnly && (
+          <form onSubmit={handleAddRevocation} className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
+            <select
+              aria-label="Revocation target type"
+              value={revokeType}
+              onChange={(e) => setRevokeType(e.target.value as 'jti' | 'sub')}
+              className="md:col-span-2 px-2.5 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+            >
+              <option value="jti">JWT jti</option>
+              <option value="sub">User sub</option>
+            </select>
+            <input
+              type="text"
+              placeholder="e.g. jti_992104ab or usr_offboarded_42"
+              value={revokeIdentifier}
+              onChange={(e) => setRevokeIdentifier(e.target.value)}
+              className="md:col-span-4 px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+            />
+            <input
+              type="text"
+              placeholder="Reason (logout / offboarding / compromised)"
+              value={revokeReason}
+              onChange={(e) => setRevokeReason(e.target.value)}
+              className="md:col-span-4 px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+            />
+            <button
+              type="submit"
+              className="md:col-span-2 px-3 py-2 text-xs font-semibold rounded-lg bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:opacity-90 transition-opacity"
+            >
+              Revoke Now
+            </button>
+          </form>
+        )}
 
-        {revokedTokens.length > 0 && (
+        {revokedTokens.length === 0 ? (
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            No revoked tokens recorded.
+          </p>
+        ) : (
           <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
             {revokedTokens.map((item) => (
               <div
@@ -1161,14 +1183,16 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
                   </code>
                   <span className="text-slate-500">· {item.reason}</span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleRemoveRevocation(item.id)}
-                  aria-label={`Clear revocation ${item.identifier}`}
-                  className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                {!readOnly && (
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveRevocation(item.id)}
+                    aria-label={`Clear revocation ${item.identifier}`}
+                    className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             ))}
           </div>

@@ -9,6 +9,7 @@ import {
 interface ApiDesignPlansSectionProps {
   mode: 'design' | 'portal_general' | 'portal_plans' | 'portal_access';
   api: GatewayService;
+  readOnly?: boolean;
   onUpdateApi: (apiId: string, updater: (curr: GatewayService) => GatewayService, auditSummary?: string) => void;
   onOpenTrafficTools: () => void;
 }
@@ -16,6 +17,7 @@ interface ApiDesignPlansSectionProps {
 export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
   mode,
   api,
+  readOnly = false,
   onUpdateApi,
   onOpenTrafficTools,
 }) => {
@@ -34,6 +36,7 @@ export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
 
   const handleCreatePlan = (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     if (!planName.trim()) return;
     const created: ApiPlan = {
       id: `plan_${Date.now().toString(36)}`,
@@ -56,6 +59,7 @@ export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
 
   const handleAddMember = (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     if (!memberName.trim() || !memberEmail.trim()) return;
     const created: ApiMember = {
       id: `mem_${Date.now().toString(36)}`,
@@ -121,7 +125,9 @@ export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
                       role="switch"
                       aria-checked={step.enabled}
                       aria-label={`Toggle ${step.policy} request policy`}
+                      disabled={readOnly}
                       onClick={() =>
+                        !readOnly &&
                         onUpdateApi(
                           api.id,
                           (curr) => ({
@@ -135,7 +141,7 @@ export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
                           `${step.enabled ? 'Disabled' : 'Enabled'} ${step.policy} policy`
                         )
                       }
-                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
                         step.enabled ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
                       }`}
                     >
@@ -171,7 +177,9 @@ export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
                       role="switch"
                       aria-checked={step.enabled}
                       aria-label={`Toggle ${step.policy} response policy`}
+                      disabled={readOnly}
                       onClick={() =>
+                        !readOnly &&
                         onUpdateApi(
                           api.id,
                           (curr) => ({
@@ -183,7 +191,7 @@ export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
                           `${step.enabled ? 'Disabled' : 'Enabled'} ${step.policy} policy`
                         )
                       }
-                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
                         step.enabled ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
                       }`}
                     >
@@ -223,11 +231,12 @@ export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
             <input
               id="portal-api-name"
               type="text"
+              disabled={readOnly}
               value={api.name}
               onChange={(e) =>
-                onUpdateApi(api.id, (curr) => ({ ...curr, name: e.target.value }))
+                !readOnly && onUpdateApi(api.id, (curr) => ({ ...curr, name: e.target.value }))
               }
-              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60"
             />
           </div>
           <div>
@@ -237,11 +246,12 @@ export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
             <input
               id="portal-api-version"
               type="text"
+              disabled={readOnly}
               value={api.version}
               onChange={(e) =>
-                onUpdateApi(api.id, (curr) => ({ ...curr, version: e.target.value }))
+                !readOnly && onUpdateApi(api.id, (curr) => ({ ...curr, version: e.target.value }))
               }
-              className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+              className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60"
             />
           </div>
           <div className="md:col-span-2">
@@ -251,11 +261,12 @@ export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
             <textarea
               id="portal-api-desc"
               rows={3}
+              disabled={readOnly}
               value={api.description}
               onChange={(e) =>
-                onUpdateApi(api.id, (curr) => ({ ...curr, description: e.target.value }))
+                !readOnly && onUpdateApi(api.id, (curr) => ({ ...curr, description: e.target.value }))
               }
-              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60"
             />
           </div>
         </div>
@@ -270,23 +281,25 @@ export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
                 Current: {api.lifecycleState}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() =>
-                onUpdateApi(
-                  api.id,
-                  (curr) => ({
-                    ...curr,
-                    lifecycleState:
-                      curr.lifecycleState === 'PUBLISHED' ? 'UNPUBLISHED' : 'PUBLISHED',
-                  }),
-                  `Changed portal lifecycle on ${api.name}`
-                )
-              }
-              className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
-            >
-              {api.lifecycleState === 'PUBLISHED' ? 'Unpublish API' : 'Publish API'}
-            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateApi(
+                    api.id,
+                    (curr) => ({
+                      ...curr,
+                      lifecycleState:
+                        curr.lifecycleState === 'PUBLISHED' ? 'UNPUBLISHED' : 'PUBLISHED',
+                    }),
+                    `Changed portal lifecycle on ${api.name}`
+                  )
+                }
+                className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+              >
+                {api.lifecycleState === 'PUBLISHED' ? 'Unpublish API' : 'Publish API'}
+              </button>
+            )}
           </div>
 
           <div className="flex items-center justify-between p-4 rounded-lg border border-slate-200 dark:border-slate-800">
@@ -298,22 +311,24 @@ export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
                 Current: {api.visibility}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() =>
-                onUpdateApi(
-                  api.id,
-                  (curr) => ({
-                    ...curr,
-                    visibility: curr.visibility === 'PUBLIC' ? 'PRIVATE' : 'PUBLIC',
-                  }),
-                  `Toggled portal visibility on ${api.name}`
-                )
-              }
-              className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
-            >
-              Make {api.visibility === 'PUBLIC' ? 'Private' : 'Public'}
-            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateApi(
+                    api.id,
+                    (curr) => ({
+                      ...curr,
+                      visibility: curr.visibility === 'PUBLIC' ? 'PRIVATE' : 'PUBLIC',
+                    }),
+                    `Toggled portal visibility on ${api.name}`
+                  )
+                }
+                className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                Make {api.visibility === 'PUBLIC' ? 'Private' : 'Public'}
+              </button>
+            )}
           </div>
         </div>
       </section>
@@ -336,76 +351,78 @@ export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
             </div>
           </div>
 
-          <form
-            onSubmit={handleCreatePlan}
-            className="px-6 py-4 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
-          >
-            <div className="md:col-span-3">
-              <label htmlFor="plan-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Plan Name
-              </label>
-              <input
-                id="plan-name"
-                type="text"
-                value={planName}
-                onChange={(e) => setPlanName(e.target.value)}
-                placeholder="e.g. Partner Gold OAuth2"
-                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-              />
-            </div>
-            <div className="md:col-span-2">
-              <label htmlFor="plan-sec" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Security
-              </label>
-              <select
-                id="plan-sec"
-                value={planSecurity}
-                onChange={(e) => setPlanSecurity(e.target.value as ApiPlan['securityType'])}
-                className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-              >
-                <option value="OAUTH2">OAuth2</option>
-                <option value="JWT">JWT</option>
-                <option value="API_KEY">API Key</option>
-                <option value="KEY_LESS">Keyless</option>
-              </select>
-            </div>
-            <div className="md:col-span-2">
-              <label htmlFor="plan-val" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Approval
-              </label>
-              <select
-                id="plan-val"
-                value={planValidation}
-                onChange={(e) => setPlanValidation(e.target.value as ApiPlan['validation'])}
-                className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-              >
-                <option value="AUTO">Auto-validate</option>
-                <option value="MANUAL">Manual review</option>
-              </select>
-            </div>
-            <div className="md:col-span-2">
-              <label htmlFor="plan-rpm" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Limit (RPM)
-              </label>
-              <input
-                id="plan-rpm"
-                type="number"
-                min={1}
-                value={planRpm}
-                onChange={(e) => setPlanRpm(Number(e.target.value))}
-                className="w-full px-2.5 py-2 text-xs font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-              />
-            </div>
-            <div className="md:col-span-3">
-              <button
-                type="submit"
-                className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Add &amp; Publish Plan
-              </button>
-            </div>
-          </form>
+          {!readOnly && (
+            <form
+              onSubmit={handleCreatePlan}
+              className="px-6 py-4 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
+            >
+              <div className="md:col-span-3">
+                <label htmlFor="plan-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Plan Name
+                </label>
+                <input
+                  id="plan-name"
+                  type="text"
+                  value={planName}
+                  onChange={(e) => setPlanName(e.target.value)}
+                  placeholder="e.g. Partner Gold OAuth2"
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <label htmlFor="plan-sec" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Security
+                </label>
+                <select
+                  id="plan-sec"
+                  value={planSecurity}
+                  onChange={(e) => setPlanSecurity(e.target.value as ApiPlan['securityType'])}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                >
+                  <option value="OAUTH2">OAuth2</option>
+                  <option value="JWT">JWT</option>
+                  <option value="API_KEY">API Key</option>
+                  <option value="KEY_LESS">Keyless</option>
+                </select>
+              </div>
+              <div className="md:col-span-2">
+                <label htmlFor="plan-val" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Approval
+                </label>
+                <select
+                  id="plan-val"
+                  value={planValidation}
+                  onChange={(e) => setPlanValidation(e.target.value as ApiPlan['validation'])}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                >
+                  <option value="AUTO">Auto-validate</option>
+                  <option value="MANUAL">Manual review</option>
+                </select>
+              </div>
+              <div className="md:col-span-2">
+                <label htmlFor="plan-rpm" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Limit (RPM)
+                </label>
+                <input
+                  id="plan-rpm"
+                  type="number"
+                  min={1}
+                  value={planRpm}
+                  onChange={(e) => setPlanRpm(Number(e.target.value))}
+                  className="w-full px-2.5 py-2 text-xs font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-3">
+                <button
+                  type="submit"
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add &amp; Publish Plan
+                </button>
+              </div>
+            </form>
+          )}
 
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
@@ -416,67 +433,77 @@ export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
                   <th className="py-3 px-4">Rate / Daily Quota</th>
                   <th className="py-3 px-4 text-right">Subscriptions</th>
                   <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-6 text-right">Action</th>
+                  {!readOnly && <th className="py-3 px-6 text-right">Action</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {api.plans.map((plan) => (
-                  <tr key={plan.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="py-3.5 px-6">
-                      <div className="font-medium text-sm text-slate-900 dark:text-slate-100">
-                        {plan.name}
-                      </div>
-                      <div className="text-slate-500 dark:text-slate-400 mt-0.5">
-                        {plan.validation === 'AUTO' ? 'Auto approval' : 'Manual approval'} · {plan.description}
-                      </div>
-                    </td>
-                    <td className="py-3.5 px-4 font-mono text-indigo-700 dark:text-indigo-400">
-                      {plan.securityType}
-                    </td>
-                    <td className="py-3.5 px-4 font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                      {plan.rateLimitRpm} rpm · {plan.quotaPerDay.toLocaleString()}/day
-                    </td>
-                    <td className="py-3.5 px-4 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                      {plan.activeSubscriptions}
-                    </td>
-                    <td className="py-3.5 px-4 font-medium">
-                      <span
-                        className={
-                          plan.status === 'PUBLISHED'
-                            ? 'text-emerald-700 dark:text-emerald-400'
-                            : 'text-amber-700 dark:text-amber-400'
-                        }
-                      >
-                        {plan.status}
-                      </span>
-                    </td>
-                    <td className="py-3.5 px-6 text-right">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateApi(
-                            api.id,
-                            (curr) => ({
-                              ...curr,
-                              plans: curr.plans.map((p) =>
-                                p.id === plan.id
-                                  ? {
-                                      ...p,
-                                      status: p.status === 'PUBLISHED' ? 'DEPRECATED' : 'PUBLISHED',
-                                    }
-                                  : p
-                              ),
-                            }),
-                            `Updated plan status for "${plan.name}"`
-                          )
-                        }
-                        className="text-indigo-700 dark:text-indigo-400 font-medium hover:underline"
-                      >
-                        {plan.status === 'PUBLISHED' ? 'Deprecate' : 'Re-publish'}
-                      </button>
+                {api.plans.length === 0 ? (
+                  <tr>
+                    <td colSpan={readOnly ? 5 : 6} className="py-10 px-6 text-center text-slate-500 dark:text-slate-400">
+                      No plans configured yet.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  api.plans.map((plan) => (
+                    <tr key={plan.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="py-3.5 px-6">
+                        <div className="font-medium text-sm text-slate-900 dark:text-slate-100">
+                          {plan.name}
+                        </div>
+                        <div className="text-slate-500 dark:text-slate-400 mt-0.5">
+                          {plan.validation === 'AUTO' ? 'Auto approval' : 'Manual approval'} · {plan.description}
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-4 font-mono text-indigo-700 dark:text-indigo-400">
+                        {plan.securityType}
+                      </td>
+                      <td className="py-3.5 px-4 font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                        {plan.rateLimitRpm} rpm · {plan.quotaPerDay.toLocaleString()}/day
+                      </td>
+                      <td className="py-3.5 px-4 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                        {plan.activeSubscriptions}
+                      </td>
+                      <td className="py-3.5 px-4 font-medium">
+                        <span
+                          className={
+                            plan.status === 'PUBLISHED'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-amber-700 dark:text-amber-400'
+                          }
+                        >
+                          {plan.status}
+                        </span>
+                      </td>
+                      {!readOnly && (
+                        <td className="py-3.5 px-6 text-right">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateApi(
+                                api.id,
+                                (curr) => ({
+                                  ...curr,
+                                  plans: curr.plans.map((p) =>
+                                    p.id === plan.id
+                                      ? {
+                                          ...p,
+                                          status: p.status === 'PUBLISHED' ? 'DEPRECATED' : 'PUBLISHED',
+                                        }
+                                      : p
+                                  ),
+                                }),
+                                `Updated plan status for "${plan.name}"`
+                              )
+                            }
+                            className="text-indigo-700 dark:text-indigo-400 font-medium hover:underline"
+                          >
+                            {plan.status === 'PUBLISHED' ? 'Deprecate' : 'Re-publish'}
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -500,74 +527,76 @@ export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
         </div>
       </div>
 
-      <form
-        onSubmit={handleAddMember}
-        className="px-6 py-4 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
-      >
-        <div className="md:col-span-3">
-          <label htmlFor="mem-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-            User or Group Name
-          </label>
-          <input
-            id="mem-name"
-            type="text"
-            value={memberName}
-            onChange={(e) => setMemberName(e.target.value)}
-            placeholder="e.g. Payments SRE Team"
-            className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-          />
-        </div>
-        <div className="md:col-span-3">
-          <label htmlFor="mem-email" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-            Email / Group Alias
-          </label>
-          <input
-            id="mem-email"
-            type="email"
-            value={memberEmail}
-            onChange={(e) => setMemberEmail(e.target.value)}
-            placeholder="sre@company.io"
-            className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-          />
-        </div>
-        <div className="md:col-span-2">
-          <label htmlFor="mem-type" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-            Principal
-          </label>
-          <select
-            id="mem-type"
-            value={memberType}
-            onChange={(e) => setMemberType(e.target.value as ApiMember['type'])}
-            className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-          >
-            <option value="USER">User</option>
-            <option value="GROUP">Group</option>
-          </select>
-        </div>
-        <div className="md:col-span-2">
-          <label htmlFor="mem-role" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-            Role
-          </label>
-          <select
-            id="mem-role"
-            value={memberRole}
-            onChange={(e) => setMemberRole(e.target.value as ApiMember['role'])}
-            className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-          >
-            <option value="OWNER">Owner</option>
-            <option value="USER">User</option>
-            <option value="REVIEWER">Reviewer</option>
-          </select>
-        </div>
-        <div className="md:col-span-2">
-          <button
-            type="submit"
-            className="w-full px-3.5 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 whitespace-nowrap"
-          >
-            Add Access
-          </button>
-        </div>
-      </form>
+      {!readOnly && (
+        <form
+          onSubmit={handleAddMember}
+          className="px-6 py-4 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
+        >
+          <div className="md:col-span-3">
+            <label htmlFor="mem-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              User or Group Name
+            </label>
+            <input
+              id="mem-name"
+              type="text"
+              value={memberName}
+              onChange={(e) => setMemberName(e.target.value)}
+              placeholder="e.g. Platform SRE Team"
+              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+            />
+          </div>
+          <div className="md:col-span-3">
+            <label htmlFor="mem-email" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Email / Group Alias
+            </label>
+            <input
+              id="mem-email"
+              type="email"
+              value={memberEmail}
+              onChange={(e) => setMemberEmail(e.target.value)}
+              placeholder="sre@company.io"
+              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+            />
+          </div>
+          <div className="md:col-span-2">
+            <label htmlFor="mem-type" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Principal
+            </label>
+            <select
+              id="mem-type"
+              value={memberType}
+              onChange={(e) => setMemberType(e.target.value as ApiMember['type'])}
+              className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+            >
+              <option value="USER">User</option>
+              <option value="GROUP">Group</option>
+            </select>
+          </div>
+          <div className="md:col-span-2">
+            <label htmlFor="mem-role" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Role
+            </label>
+            <select
+              id="mem-role"
+              value={memberRole}
+              onChange={(e) => setMemberRole(e.target.value as ApiMember['role'])}
+              className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+            >
+              <option value="OWNER">Owner</option>
+              <option value="USER">User</option>
+              <option value="REVIEWER">Reviewer</option>
+            </select>
+          </div>
+          <div className="md:col-span-2">
+            <button
+              type="submit"
+              className="w-full px-3.5 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 whitespace-nowrap"
+            >
+              Add Access
+            </button>
+          </div>
+        </form>
+      )}
 
       <div className="overflow-x-auto">
         <table className="w-full text-left border-collapse text-xs">
@@ -576,39 +605,49 @@ export const ApiDesignPlansSection: React.FC<ApiDesignPlansSectionProps> = ({
               <th className="py-3 px-6">Principal</th>
               <th className="py-3 px-4">Type</th>
               <th className="py-3 px-4">Role</th>
-              <th className="py-3 px-6 text-right">Action</th>
+              {!readOnly && <th className="py-3 px-6 text-right">Action</th>}
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-            {api.members.map((m) => (
-              <tr key={m.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                <td className="py-3.5 px-6">
-                  <div className="font-medium text-sm text-slate-900 dark:text-slate-100">{m.name}</div>
-                  <div className="font-mono text-slate-500 dark:text-slate-400">{m.email}</div>
-                </td>
-                <td className="py-3.5 px-4 font-mono text-slate-600 dark:text-slate-400">{m.type}</td>
-                <td className="py-3.5 px-4 font-mono text-indigo-700 dark:text-indigo-400">{m.role}</td>
-                <td className="py-3.5 px-6 text-right">
-                  {m.role !== 'PRIMARY_OWNER' ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateApi(api.id, (curr) => ({
-                          ...curr,
-                          members: curr.members.filter((item) => item.id !== m.id),
-                        }))
-                      }
-                      aria-label={`Remove member ${m.name}`}
-                      className="text-slate-400 hover:text-red-600 dark:hover:text-red-400"
-                    >
-                      <Trash2 className="w-4 h-4 inline" />
-                    </button>
-                  ) : (
-                    <span className="text-slate-400">Protected</span>
-                  )}
+            {api.members.length === 0 ? (
+              <tr>
+                <td colSpan={readOnly ? 3 : 4} className="py-10 px-6 text-center text-slate-500 dark:text-slate-400">
+                  No additional members assigned to this API yet.
                 </td>
               </tr>
-            ))}
+            ) : (
+              api.members.map((m) => (
+                <tr key={m.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                  <td className="py-3.5 px-6">
+                    <div className="font-medium text-sm text-slate-900 dark:text-slate-100">{m.name}</div>
+                    <div className="font-mono text-slate-500 dark:text-slate-400">{m.email}</div>
+                  </td>
+                  <td className="py-3.5 px-4 font-mono text-slate-600 dark:text-slate-400">{m.type}</td>
+                  <td className="py-3.5 px-4 font-mono text-indigo-700 dark:text-indigo-400">{m.role}</td>
+                  {!readOnly && (
+                    <td className="py-3.5 px-6 text-right">
+                      {m.role !== 'PRIMARY_OWNER' ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateApi(api.id, (curr) => ({
+                              ...curr,
+                              members: curr.members.filter((item) => item.id !== m.id),
+                            }))
+                          }
+                          aria-label={`Remove member ${m.name}`}
+                          className="text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                        >
+                          <Trash2 className="w-4 h-4 inline" />
+                        </button>
+                      ) : (
+                        <span className="text-slate-400">Protected</span>
+                      )}
+                    </td>
+                  )}
+                </tr>
+              ))
+            )}
           </tbody>
         </table>
       </div>

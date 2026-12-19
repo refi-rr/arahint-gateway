@@ -22,6 +22,7 @@ type ProxySubTab = 'entrypoints' | 'hardening' | 'cors' | 'deployments' | 'respo
 interface ApiProxyGeneralSectionProps {
   api: GatewayService;
   actorEmail?: string;
+  readOnly?: boolean;
   onUpdateApi: (apiId: string, updater: (curr: GatewayService) => GatewayService, auditSummary?: string) => void;
   onDeployApi: (apiId: string) => void;
 }
@@ -31,6 +32,7 @@ const ALL_METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
 export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
   api,
   actorEmail,
+  readOnly = false,
   onUpdateApi,
   onDeployApi,
 }) => {
@@ -39,7 +41,7 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
   const [newVhostHost, setNewVhostHost] = useState('');
   const [newVhostPath, setNewVhostPath] = useState(`/${api.slug}`);
   const [newTag, setNewTag] = useState('');
-  const [testCorsOrigin, setTestCorsOrigin] = useState('https://portal.nusantara-finpay.io');
+  const [testCorsOrigin, setTestCorsOrigin] = useState('https://app.example.com');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
     api.responseTemplates[0]?.id || ''
   );
@@ -55,6 +57,7 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
   );
 
   const handleToggleEntrypoint = (epId: string) => {
+    if (readOnly) return;
     onUpdateApi(
       api.id,
       (curr) => ({
@@ -68,6 +71,7 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
   };
 
   const handleDeleteEntrypoint = (epId: string) => {
+    if (readOnly) return;
     onUpdateApi(
       api.id,
       (curr) => ({
@@ -82,6 +86,7 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
     name: EntrypointConfig['name'],
     mode: EntrypointConfig['mode']
   ) => {
+    if (readOnly) return;
     if (api.entrypoints.some((e) => e.name === name)) return;
     onUpdateApi(
       api.id,
@@ -105,6 +110,7 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
   };
 
   const handleToggleSubEntrypoint = (subId: string) => {
+    if (readOnly) return;
     onUpdateApi(
       api.id,
       (curr) => ({
@@ -121,6 +127,7 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
 
   const handleAddVirtualHost = (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     if (!newVhostHost.trim()) return;
     onUpdateApi(
       api.id,
@@ -142,6 +149,7 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
 
   const handleAddShardingTag = (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     const cleaned = newTag.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-');
     if (!cleaned || api.shardingTags.includes(cleaned)) return;
     onUpdateApi(
@@ -154,6 +162,7 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
 
   const handleAddResponseTemplate = (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     const cleaned = newTemplateKey.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_');
     if (!cleaned) return;
     const created: ResponseTemplateConfig = {
@@ -218,19 +227,21 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
               <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
                 Entrypoints
               </h2>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateApi(
-                    api.id,
-                    (curr) => ({ ...curr, virtualHostMode: !curr.virtualHostMode }),
-                    `Switched ${api.name} to ${api.virtualHostMode ? 'context-path' : 'virtual-hosts'} mode`
-                  )
-                }
-                className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
-              >
-                {api.virtualHostMode ? 'Switch to context-path mode' : 'Switch to virtual-hosts mode'}
-              </button>
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateApi(
+                      api.id,
+                      (curr) => ({ ...curr, virtualHostMode: !curr.virtualHostMode }),
+                      `Switched ${api.name} to ${api.virtualHostMode ? 'context-path' : 'virtual-hosts'} mode`
+                    )
+                  }
+                  className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+                >
+                  {api.virtualHostMode ? 'Switch to context-path mode' : 'Switch to virtual-hosts mode'}
+                </button>
+              )}
             </div>
 
             {!api.virtualHostMode ? (
@@ -260,8 +271,10 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                     <input
                       id="api-context-path"
                       type="text"
+                      disabled={readOnly}
                       value={api.contextPath}
                       onChange={(e) =>
+                        !readOnly &&
                         onUpdateApi(api.id, (curr) => ({
                           ...curr,
                           contextPath: e.target.value.startsWith('/')
@@ -269,7 +282,7 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                             : `/${e.target.value}`,
                         }))
                       }
-                      className="flex-1 min-w-0 px-3.5 py-2.5 text-sm font-mono bg-transparent text-slate-900 dark:text-slate-100 focus:outline-none"
+                      className="flex-1 min-w-0 px-3.5 py-2.5 text-sm font-mono bg-transparent text-slate-900 dark:text-slate-100 focus:outline-none disabled:opacity-60"
                     />
                     <span className="px-3 flex items-center text-red-500 text-sm shrink-0" aria-hidden="true">
                       *
@@ -350,12 +363,12 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                       <th className="py-3 px-4">Mode</th>
                       <th className="py-3 px-4">Status</th>
                       <th className="py-3 px-4">Enable</th>
-                      <th className="py-3 px-5 text-right">Actions</th>
+                      {!readOnly && <th className="py-3 px-5 text-right">Actions</th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                     {api.entrypoints.map((ep) => {
-                      const isEditing = editingEntrypointId === ep.id;
+                      const isEditing = !readOnly && editingEntrypointId === ep.id;
                       return (
                         <React.Fragment key={ep.id}>
                           <tr className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
@@ -374,8 +387,9 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                                 role="switch"
                                 aria-checked={ep.enabled}
                                 aria-label={`Toggle ${ep.name} entrypoint`}
+                                disabled={readOnly}
                                 onClick={() => handleToggleEntrypoint(ep.id)}
-                                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
                                   ep.enabled
                                     ? 'bg-indigo-600'
                                     : 'bg-slate-300 dark:bg-slate-700'
@@ -388,28 +402,30 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                                 />
                               </button>
                             </td>
-                            <td className="py-3.5 px-5 text-right">
-                              <div className="inline-flex items-center gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setEditingEntrypointId(isEditing ? null : ep.id)
-                                  }
-                                  aria-label={`Configure ${ep.name} entrypoint`}
-                                  className="p-1.5 rounded-md text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-                                >
-                                  <Pencil className="w-4 h-4" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteEntrypoint(ep.id)}
-                                  aria-label={`Delete ${ep.name} entrypoint`}
-                                  className="p-1.5 rounded-md text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-                                >
-                                  <Trash2 className="w-4 h-4" />
-                                </button>
-                              </div>
-                            </td>
+                            {!readOnly && (
+                              <td className="py-3.5 px-5 text-right">
+                                <div className="inline-flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEditingEntrypointId(isEditing ? null : ep.id)
+                                    }
+                                    aria-label={`Configure ${ep.name} entrypoint`}
+                                    className="p-1.5 rounded-md text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                  >
+                                    <Pencil className="w-4 h-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteEntrypoint(ep.id)}
+                                    aria-label={`Delete ${ep.name} entrypoint`}
+                                    className="p-1.5 rounded-md text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              </td>
+                            )}
                           </tr>
                           {isEditing && (
                             <tr className="bg-slate-50/80 dark:bg-slate-950/60">
@@ -478,32 +494,34 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
               </div>
 
               {/* Quick Add Missing Protocol Entrypoints */}
-              <div className="px-5 py-3 bg-slate-50/70 dark:bg-slate-950/50 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2 text-xs">
-                <span className="text-slate-500 dark:text-slate-400">Add protocol listener:</span>
-                {(
-                  [
-                    ['HTTP Proxy', 'Sync'],
-                    ['SSE', 'Sub'],
-                    ['HTTP post', 'Pub'],
-                    ['Websocket', 'Pub/Sub'],
-                    ['gRPC', 'Pub/Sub'],
-                  ] as [EntrypointConfig['name'], EntrypointConfig['mode']][]
-                ).map(([name, mode]) => {
-                  const exists = api.entrypoints.some((e) => e.name === name);
-                  return (
-                    <button
-                      key={name}
-                      type="button"
-                      disabled={exists}
-                      onClick={() => handleAddEntrypoint(name, mode)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors"
-                    >
-                      <Plus className="w-3 h-3" />
-                      {name} ({mode})
-                    </button>
-                  );
-                })}
-              </div>
+              {!readOnly && (
+                <div className="px-5 py-3 bg-slate-50/70 dark:bg-slate-950/50 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2 text-xs">
+                  <span className="text-slate-500 dark:text-slate-400">Add protocol listener:</span>
+                  {(
+                    [
+                      ['HTTP Proxy', 'Sync'],
+                      ['SSE', 'Sub'],
+                      ['HTTP post', 'Pub'],
+                      ['Websocket', 'Pub/Sub'],
+                      ['gRPC', 'Pub/Sub'],
+                    ] as [EntrypointConfig['name'], EntrypointConfig['mode']][]
+                  ).map(([name, mode]) => {
+                    const exists = api.entrypoints.some((e) => e.name === name);
+                    return (
+                      <button
+                        key={name}
+                        type="button"
+                        disabled={exists}
+                        onClick={() => handleAddEntrypoint(name, mode)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors"
+                      >
+                        <Plus className="w-3 h-3" />
+                        {name} ({mode})
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </section>
 
@@ -546,8 +564,9 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                           role="switch"
                           aria-checked={sub.enabled}
                           aria-label={`Toggle ${sub.type} subscription entrypoint`}
+                          disabled={readOnly}
                           onClick={() => handleToggleSubEntrypoint(sub.id)}
-                          className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                          className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
                             sub.enabled
                               ? 'bg-indigo-600'
                               : 'bg-slate-300 dark:bg-slate-700'
@@ -589,7 +608,9 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                 role="switch"
                 aria-checked={api.deadLetter.enabled}
                 aria-label="Enable Dead Letter Queue"
+                disabled={readOnly}
                 onClick={() =>
+                  !readOnly &&
                   onUpdateApi(
                     api.id,
                     (curr) => ({
@@ -599,7 +620,7 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                     `${api.deadLetter.enabled ? 'Disabled' : 'Enabled'} Dead Letter Queue on ${api.name}`
                   )
                 }
-                className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
+                className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
                   api.deadLetter.enabled ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
                 }`}
               >
@@ -704,14 +725,16 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
               role="switch"
               aria-checked={api.cors.enabled}
               aria-label="Enable CORS"
+              disabled={readOnly}
               onClick={() =>
+                !readOnly &&
                 onUpdateApi(
                   api.id,
                   (curr) => ({ ...curr, cors: { ...curr.cors, enabled: !curr.cors.enabled } }),
                   `Toggled CORS on ${api.name}`
                 )
               }
-              className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
+              className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
                 api.cors.enabled ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
               }`}
             >
@@ -842,17 +865,19 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                 Assign tags to control which gateway regions serve this API.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                onDeployApi(api.id);
-                setDeployFeedback(`Published latest configuration for "${api.name}" to gateway nodes.`);
-              }}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors whitespace-nowrap"
-            >
-              <Rocket className="w-3.5 h-3.5" />
-              Deploy API
-            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={() => {
+                  onDeployApi(api.id);
+                  setDeployFeedback(`Published latest configuration for "${api.name}" to gateway nodes.`);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors whitespace-nowrap"
+              >
+                <Rocket className="w-3.5 h-3.5" />
+                Deploy API
+              </button>
+            )}
           </div>
 
           {deployFeedback && (
@@ -871,36 +896,40 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                 <button
                   key={tag}
                   type="button"
+                  disabled={readOnly}
                   onClick={() =>
+                    !readOnly &&
                     onUpdateApi(api.id, (curr) => ({
                       ...curr,
                       shardingTags: curr.shardingTags.filter((t) => t !== tag),
                     }))
                   }
                   aria-label={`Remove sharding tag ${tag}`}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 hover:border-red-400"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 hover:border-red-400 disabled:hover:border-slate-300 disabled:cursor-default"
                 >
                   {tag}
-                  <span className="text-slate-400">×</span>
+                  {!readOnly && <span className="text-slate-400">×</span>}
                 </button>
               ))}
             </div>
-            <form onSubmit={handleAddShardingTag} className="flex gap-2 max-w-md">
-              <input
-                type="text"
-                value={newTag}
-                onChange={(e) => setNewTag(e.target.value)}
-                placeholder="e.g. dmz-jakarta, pqc-strict"
-                aria-label="New sharding tag"
-                className="flex-1 px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-              />
-              <button
-                type="submit"
-                className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                Add Tag
-              </button>
-            </form>
+            {!readOnly && (
+              <form onSubmit={handleAddShardingTag} className="flex gap-2 max-w-md">
+                <input
+                  type="text"
+                  value={newTag}
+                  onChange={(e) => setNewTag(e.target.value)}
+                  placeholder="e.g. dmz-jakarta, pqc-strict"
+                  aria-label="New sharding tag"
+                  className="flex-1 px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+                <button
+                  type="submit"
+                  className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  Add Tag
+                </button>
+              </form>
+            )}
           </div>
 
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
@@ -939,22 +968,24 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                 Customize error payloads emitted by Pingora filters (Rate Limit 429, OAuth2 401, PQC Upgrade 426).
               </p>
             </div>
-            <form onSubmit={handleAddResponseTemplate} className="flex gap-2">
-              <input
-                type="text"
-                value={newTemplateKey}
-                onChange={(e) => setNewTemplateKey(e.target.value)}
-                placeholder="CUSTOM_ERROR_KEY"
-                aria-label="New response template key"
-                className="px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-              />
-              <button
-                type="submit"
-                className="px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 whitespace-nowrap"
-              >
-                Add Template
-              </button>
-            </form>
+            {!readOnly && (
+              <form onSubmit={handleAddResponseTemplate} className="flex gap-2">
+                <input
+                  type="text"
+                  value={newTemplateKey}
+                  onChange={(e) => setNewTemplateKey(e.target.value)}
+                  placeholder="CUSTOM_ERROR_KEY"
+                  aria-label="New response template key"
+                  className="px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+                <button
+                  type="submit"
+                  className="px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 whitespace-nowrap"
+                >
+                  Add Template
+                </button>
+              </form>
+            )}
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -990,8 +1021,10 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                       type="number"
                       min={200}
                       max={599}
+                      disabled={readOnly}
                       value={selectedTemplate.statusCode}
                       onChange={(e) =>
+                        !readOnly &&
                         onUpdateApi(api.id, (curr) => ({
                           ...curr,
                           responseTemplates: curr.responseTemplates.map((t) =>
@@ -1001,7 +1034,7 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                           ),
                         }))
                       }
-                      className="w-full px-3 py-2 text-xs font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      className="w-full px-3 py-2 text-xs font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60"
                     />
                   </div>
                   <div>
@@ -1011,8 +1044,10 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                     <input
                       id="tpl-ct"
                       type="text"
+                      disabled={readOnly}
                       value={selectedTemplate.contentType}
                       onChange={(e) =>
+                        !readOnly &&
                         onUpdateApi(api.id, (curr) => ({
                           ...curr,
                           responseTemplates: curr.responseTemplates.map((t) =>
@@ -1022,7 +1057,7 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                           ),
                         }))
                       }
-                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60"
                     />
                   </div>
                 </div>
@@ -1033,8 +1068,10 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                   <textarea
                     id="tpl-body"
                     rows={7}
+                    disabled={readOnly}
                     value={selectedTemplate.body}
                     onChange={(e) =>
+                      !readOnly &&
                       onUpdateApi(api.id, (curr) => ({
                         ...curr,
                         responseTemplates: curr.responseTemplates.map((t) =>
@@ -1042,7 +1079,7 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
                         ),
                       }))
                     }
-                    className="w-full p-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-950 text-slate-100"
+                    className="w-full p-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-950 text-slate-100 disabled:opacity-70"
                   />
                 </div>
               </div>
@@ -1054,6 +1091,7 @@ export const ApiProxyGeneralSection: React.FC<ApiProxyGeneralSectionProps> = ({
         <ProductionBaselineSection
           api={api}
           actorEmail={actorEmail}
+          readOnly={readOnly}
           onUpdateApi={onUpdateApi}
         />
       )}

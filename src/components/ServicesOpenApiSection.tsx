@@ -68,7 +68,8 @@ export const ServicesOpenApiSection: React.FC<ServicesOpenApiSectionProps> = ({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const effectiveTenantId = role === 'admin' ? targetTenantId : activeTenantId;
+  const isAdmin = role === 'admin';
+  const effectiveTenantId = targetTenantId || activeTenantId || tenants[0]?.id || '';
   const effectiveTenant = tenants.find((t) => t.id === effectiveTenantId) || tenants[0];
 
   const parsedResult = useMemo(() => {
@@ -271,22 +272,22 @@ export const ServicesOpenApiSection: React.FC<ServicesOpenApiSectionProps> = ({
   };
 
   const visibleServices = useMemo(() => {
-    const base = role === 'admin' ? services : services.filter((s) => s.tenantId === activeTenantId);
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return base;
-    return base.filter(
+    if (!q) return services;
+    return services.filter(
       (s) =>
         s.name.toLowerCase().includes(q) ||
         s.slug.toLowerCase().includes(q) ||
         s.upstreamBaseUrl.toLowerCase().includes(q)
     );
-  }, [services, role, activeTenantId, searchQuery]);
+  }, [services, searchQuery]);
 
   const tenantMap = useMemo(() => new Map(tenants.map((t) => [t.id, t])), [tenants]);
 
   return (
     <div className="space-y-8">
-      {/* Dual-Mode Auto-Canvas Builder: OpenAPI JSON + Manual Sample JSON */}
+      {/* Dual-Mode Auto-Canvas Builder (Admin Only) */}
+      {isAdmin && (
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         <div className="px-6 pt-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-end justify-between gap-4">
           <div className="space-y-3">
@@ -469,7 +470,7 @@ export const ServicesOpenApiSection: React.FC<ServicesOpenApiSectionProps> = ({
                     setRawJson(e.target.value);
                     setUploadError(null);
                   }}
-                  placeholder='Paste openapi.json here or click "Load Commerce Inventory OpenAPI 3.1" above...'
+                  placeholder='Paste your OpenAPI 3.x / Swagger 2.0 JSON specification here or upload a .json file...'
                   className="w-full p-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-600"
                 />
               </div>
@@ -704,9 +705,10 @@ export const ServicesOpenApiSection: React.FC<ServicesOpenApiSectionProps> = ({
           </div>
         )}
       </section>
+      )}
 
-      {/* Live Animated Request Data Flow Diagram (triggers automatically when OpenAPI JSON or Manual JSON parses successfully) */}
-      {builderTab === 'openapi' && previewOpenApiService && (
+      {/* Live Animated Request Data Flow Diagram (Admin preview only) */}
+      {isAdmin && builderTab === 'openapi' && previewOpenApiService && (
         <RequestFlowDiagram
           api={previewOpenApiService}
           autoPlay
@@ -715,7 +717,7 @@ export const ServicesOpenApiSection: React.FC<ServicesOpenApiSectionProps> = ({
         />
       )}
 
-      {builderTab === 'manual' && manualParsed?.ok && (
+      {isAdmin && builderTab === 'manual' && manualParsed?.ok && (
         <RequestFlowDiagram
           api={manualParsed.service}
           autoPlay
@@ -794,18 +796,30 @@ export const ServicesOpenApiSection: React.FC<ServicesOpenApiSectionProps> = ({
                         {svc.routes.length}
                       </td>
                       <td className="py-3.5 px-4">
-                        <button
-                          type="button"
-                          onClick={() => onToggleServiceStatus(svc.id)}
-                          aria-label={`Toggle status for ${svc.name}`}
-                          className={`font-medium hover:underline ${
-                            svc.status === 'active'
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : 'text-amber-700 dark:text-amber-400'
-                          }`}
-                        >
-                          {svc.status === 'active' ? 'Active' : 'Paused'}
-                        </button>
+                        {isAdmin ? (
+                          <button
+                            type="button"
+                            onClick={() => onToggleServiceStatus(svc.id)}
+                            aria-label={`Toggle status for ${svc.name}`}
+                            className={`font-medium hover:underline ${
+                              svc.status === 'active'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-amber-700 dark:text-amber-400'
+                            }`}
+                          >
+                            {svc.status === 'active' ? 'Active' : 'Paused'}
+                          </button>
+                        ) : (
+                          <span
+                            className={`font-medium ${
+                              svc.status === 'active'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-amber-700 dark:text-amber-400'
+                            }`}
+                          >
+                            {svc.status === 'active' ? 'Active' : 'Paused'}
+                          </span>
+                        )}
                       </td>
                       <td className="py-3.5 px-6 text-right">
                         <div className="inline-flex items-center gap-3">
@@ -816,7 +830,7 @@ export const ServicesOpenApiSection: React.FC<ServicesOpenApiSectionProps> = ({
                               className="inline-flex items-center gap-1 font-medium text-indigo-700 dark:text-indigo-400 hover:underline whitespace-nowrap"
                             >
                               <SlidersHorizontal className="w-3.5 h-3.5" />
-                              Configure
+                              {isAdmin ? 'Configure' : 'Inspect'}
                             </button>
                           )}
                           <button
@@ -827,14 +841,16 @@ export const ServicesOpenApiSection: React.FC<ServicesOpenApiSectionProps> = ({
                             <BookOpen className="w-3.5 h-3.5" />
                             API Docs
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => onDeleteService(svc.id)}
-                            aria-label={`Delete service ${svc.name}`}
-                            className="p-1.5 rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => onDeleteService(svc.id)}
+                              aria-label={`Delete service ${svc.name}`}
+                              className="p-1.5 rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>

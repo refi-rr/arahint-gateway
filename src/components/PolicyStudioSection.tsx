@@ -53,6 +53,7 @@ interface PolicyStudioSectionProps {
   api: GatewayService;
   tenant?: Tenant;
   allTenantServices?: GatewayService[];
+  readOnly?: boolean;
   autoShowFlowDiagram?: boolean;
   onDismissAutoFlowDiagram?: () => void;
   onUpdateApi: (
@@ -94,6 +95,7 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
   api,
   tenant,
   allTenantServices,
+  readOnly = false,
   autoShowFlowDiagram = false,
   onDismissAutoFlowDiagram,
   onUpdateApi,
@@ -211,6 +213,7 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
     updater: (flows: PolicyStudioFlow[]) => PolicyStudioFlow[],
     auditSummary: string
   ) => {
+    if (readOnly) return;
     onUpdateApi(
       api.id,
       (curr) => ({
@@ -223,6 +226,7 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
   };
 
   const handleOpenCatalog = (phase: PolicyPhase, index: number | null = null) => {
+    if (readOnly) return;
     setTargetPhase(phase);
     setInsertIndex(index);
     setCatalogSearch('');
@@ -555,12 +559,12 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
 
         {/* Save, Auto-Generate Canvas & Deploy API Actions */}
         <div className="flex flex-wrap items-center gap-2 pb-2.5">
-          {outOfSync && (
+          {!readOnly && outOfSync && (
             <span className="text-xs font-medium text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 px-2.5 py-1 rounded-md whitespace-nowrap">
               API out of sync
             </span>
           )}
-          {onOpenAutoCanvasBuilder && (
+          {!readOnly && onOpenAutoCanvasBuilder && (
             <button
               type="button"
               onClick={onOpenAutoCanvasBuilder}
@@ -594,28 +598,32 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
               Export .md
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => {
-              setOutOfSync(false);
-              onUpdateApi(api.id, (curr) => curr, `Saved Policy Studio flows for "${api.name}"`);
-            }}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-          >
-            <Save className="w-3.5 h-3.5" />
-            Save
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setOutOfSync(false);
-              onDeployApi(api.id);
-            }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors whitespace-nowrap"
-          >
-            <Rocket className="w-3.5 h-3.5" />
-            Deploy API
-          </button>
+          {!readOnly && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setOutOfSync(false);
+                  onUpdateApi(api.id, (curr) => curr, `Saved Policy Studio flows for "${api.name}"`);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+              >
+                <Save className="w-3.5 h-3.5" />
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOutOfSync(false);
+                  onDeployApi(api.id);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors whitespace-nowrap"
+              >
+                <Rocket className="w-3.5 h-3.5" />
+                Deploy API
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -680,15 +688,17 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
                               {plan.securityType} · {planFlows.length} flow{planFlows.length === 1 ? '' : 's'}
                             </p>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => setCreatingFlowScope({ scope: 'PLAN', planId: plan.id })}
-                            aria-label={`Add flow to plan ${plan.name}`}
-                            title={`Add flow to ${plan.name}`}
-                            className="p-1 rounded-md text-indigo-700 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 shrink-0"
-                          >
-                            <Plus className="w-3.5 h-3.5" />
-                          </button>
+                          {!readOnly && (
+                            <button
+                              type="button"
+                              onClick={() => setCreatingFlowScope({ scope: 'PLAN', planId: plan.id })}
+                              aria-label={`Add flow to plan ${plan.name}`}
+                              title={`Add flow to ${plan.name}`}
+                              className="p-1 rounded-md text-indigo-700 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 shrink-0"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
 
                         {planFlows.length === 0 ? (
@@ -735,15 +745,17 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
                   <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                     Common flows
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setCreatingFlowScope({ scope: 'COMMON' })}
-                    aria-label="Add Common Flow"
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700 dark:text-indigo-400 hover:underline"
-                  >
-                    <Plus className="w-3 h-3" />
-                    Add flow
-                  </button>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      onClick={() => setCreatingFlowScope({ scope: 'COMMON' })}
+                      aria-label="Add Common Flow"
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700 dark:text-indigo-400 hover:underline"
+                    >
+                      <Plus className="w-3 h-3" />
+                      Add flow
+                    </button>
+                  )}
                 </div>
 
                 <div className="space-y-1.5">
@@ -943,44 +955,46 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2.5 shrink-0">
-                    <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
-                      <span>Enabled</span>
+                  {!readOnly && (
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                        <span>Enabled</span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={selectedFlow.enabled}
+                          aria-label={`Toggle flow ${selectedFlow.name}`}
+                          onClick={() =>
+                            mutateFlows(
+                              (flows) =>
+                                flows.map((f) =>
+                                  f.id === selectedFlow.id ? { ...f, enabled: !f.enabled } : f
+                                ),
+                              `${selectedFlow.enabled ? 'Disabled' : 'Enabled'} flow "${selectedFlow.name}"`
+                            )
+                          }
+                          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                            selectedFlow.enabled ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
+                          }`}
+                        >
+                          <span
+                            className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
+                              selectedFlow.enabled ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </label>
+
                       <button
                         type="button"
-                        role="switch"
-                        aria-checked={selectedFlow.enabled}
-                        aria-label={`Toggle flow ${selectedFlow.name}`}
-                        onClick={() =>
-                          mutateFlows(
-                            (flows) =>
-                              flows.map((f) =>
-                                f.id === selectedFlow.id ? { ...f, enabled: !f.enabled } : f
-                              ),
-                            `${selectedFlow.enabled ? 'Disabled' : 'Enabled'} flow "${selectedFlow.name}"`
-                          )
-                        }
-                        className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
-                          selectedFlow.enabled ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
-                        }`}
+                        onClick={() => handleDeleteFlow(selectedFlow.id)}
+                        aria-label={`Delete flow ${selectedFlow.name}`}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
                       >
-                        <span
-                          className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
-                            selectedFlow.enabled ? 'translate-x-4' : 'translate-x-0'
-                          }`}
-                        />
+                        <Trash2 className="w-4 h-4" />
                       </button>
-                    </label>
-
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteFlow(selectedFlow.id)}
-                      aria-label={`Delete flow ${selectedFlow.name}`}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Gravitee v4 Phase Group Switcher: Initial Connection vs Event Messages */}
@@ -1040,22 +1054,24 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
                       </button>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const defaultPhase: PolicyPhase =
-                          phaseGroup === 'initial_connection' ? 'RESPONSE' : 'SUBSCRIBE';
-                        setTargetPhase(defaultPhase);
-                        setInsertIndex(null);
-                        setCatalogCategory('Format Converters');
-                        setCatalogSearch('');
-                        setDrawerMode('catalog');
-                      }}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors"
-                    >
-                      <Sparkles className="w-3.5 h-3.5" />
-                      Browse Format Converters
-                    </button>
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const defaultPhase: PolicyPhase =
+                            phaseGroup === 'initial_connection' ? 'RESPONSE' : 'SUBSCRIBE';
+                          setTargetPhase(defaultPhase);
+                          setInsertIndex(null);
+                          setCatalogCategory('Format Converters');
+                          setCatalogSearch('');
+                          setDrawerMode('catalog');
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        Browse Format Converters
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -1181,20 +1197,22 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
                             </p>
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() => handleOpenCatalog(lane.phase, null)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/40 transition-colors whitespace-nowrap"
-                          >
-                            <Plus className="w-3.5 h-3.5" />
-                            Add {lane.phase.toLowerCase()} policy
-                          </button>
+                          {!readOnly && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenCatalog(lane.phase, null)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/40 transition-colors whitespace-nowrap"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              Add {lane.phase.toLowerCase()} policy
+                            </button>
+                          )}
                         </div>
 
-                        {/* Horizontal Visual Pipeline Track (Drag & Drop Enabled) */}
+                        {/* Horizontal Visual Pipeline Track (Drag & Drop Enabled for Admins) */}
                         <div
                           onDragOver={(e) => {
-                            if (draggingPolicy) {
+                            if (!readOnly && draggingPolicy) {
                               e.preventDefault();
                             }
                           }}
@@ -1209,31 +1227,35 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
                               {lane.startLabel}
                             </div>
 
-                            <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            {!readOnly && (
+                              <>
+                                <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
 
-                            {/* Initial Insert "+" / Drop Slot */}
-                            <button
-                              type="button"
-                              onClick={() => handleOpenCatalog(lane.phase, 0)}
-                              onDragOver={(e) => {
-                                e.preventDefault();
-                                setDropTarget({ phase: lane.phase, index: 0 });
-                              }}
-                              onDragLeave={() => setDropTarget(null)}
-                              onDrop={(e) => {
-                                e.preventDefault();
-                                handleDropPolicyAt(lane.phase, 0);
-                              }}
-                              aria-label={`Insert policy at start of ${lane.title}`}
-                              title={`Click to add or drop a policy at start of ${lane.title}`}
-                              className={`w-7 h-7 rounded-full border-2 border-dashed flex items-center justify-center transition-all shrink-0 ${
-                                dropTarget?.phase === lane.phase && dropTarget?.index === 0
-                                  ? 'border-indigo-600 bg-indigo-600 text-white scale-125 ring-4 ring-indigo-300/60'
-                                  : 'border-indigo-400 dark:border-indigo-500 bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-600 hover:text-white hover:border-indigo-600'
-                              }`}
-                            >
-                              <Plus className="w-3.5 h-3.5" />
-                            </button>
+                                {/* Initial Insert "+" / Drop Slot */}
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenCatalog(lane.phase, 0)}
+                                  onDragOver={(e) => {
+                                    e.preventDefault();
+                                    setDropTarget({ phase: lane.phase, index: 0 });
+                                  }}
+                                  onDragLeave={() => setDropTarget(null)}
+                                  onDrop={(e) => {
+                                    e.preventDefault();
+                                    handleDropPolicyAt(lane.phase, 0);
+                                  }}
+                                  aria-label={`Insert policy at start of ${lane.title}`}
+                                  title={`Click to add or drop a policy at start of ${lane.title}`}
+                                  className={`w-7 h-7 rounded-full border-2 border-dashed flex items-center justify-center transition-all shrink-0 ${
+                                    dropTarget?.phase === lane.phase && dropTarget?.index === 0
+                                      ? 'border-indigo-600 bg-indigo-600 text-white scale-125 ring-4 ring-indigo-300/60'
+                                      : 'border-indigo-400 dark:border-indigo-500 bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-600 hover:text-white hover:border-indigo-600'
+                                  }`}
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            )}
 
                             {phasePolicies.map((pol, idx) => {
                               const def = getPolicyPluginById(pol.pluginId);
@@ -1245,8 +1267,9 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
 
                                   {/* Draggable Policy Node Card */}
                                   <div
-                                    draggable
+                                    draggable={!readOnly}
                                     onDragStart={(e) => {
+                                      if (readOnly) return;
                                       e.dataTransfer.effectAllowed = 'move';
                                       e.dataTransfer.setData('text/plain', pol.id);
                                       setDraggingPolicy({ id: pol.id, phase: lane.phase });
@@ -1256,14 +1279,16 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
                                       setDropTarget(null);
                                     }}
                                     onDragOver={(e) => {
+                                      if (readOnly) return;
                                       e.preventDefault();
                                       setDropTarget({ phase: lane.phase, index: idx });
                                     }}
                                     onDrop={(e) => {
+                                      if (readOnly) return;
                                       e.preventDefault();
                                       handleDropPolicyAt(lane.phase, idx);
                                     }}
-                                    className={`w-48 shrink-0 rounded-xl border border-l-4 ${CATEGORY_BORDER[pol.category]} bg-white dark:bg-slate-900 shadow-xs transition-all cursor-grab active:cursor-grabbing ${
+                                    className={`w-48 shrink-0 rounded-xl border border-l-4 ${CATEGORY_BORDER[pol.category]} bg-white dark:bg-slate-900 shadow-xs transition-all ${readOnly ? '' : 'cursor-grab active:cursor-grabbing'} ${
                                       simStep?.status === 'BLOCKED'
                                         ? 'border-red-500 ring-2 ring-red-400/50'
                                         : simStep?.status === 'PASSED'
@@ -1335,8 +1360,9 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
                                         role="switch"
                                         aria-checked={pol.enabled}
                                         aria-label={`Toggle ${pol.name} policy`}
-                                        onClick={() => handleTogglePolicy(pol.id)}
-                                        className={`relative inline-flex h-4 w-7 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                                        disabled={readOnly}
+                                        onClick={() => !readOnly && handleTogglePolicy(pol.id)}
+                                        className={`relative inline-flex h-4 w-7 shrink-0 rounded-full border-2 border-transparent transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
                                           pol.enabled ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
                                         }`}
                                       >
@@ -1348,69 +1374,79 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
                                       </button>
 
                                       <div className="flex items-center gap-0.5">
-                                        <button
-                                          type="button"
-                                          disabled={idx === 0}
-                                          onClick={() => handleMovePolicy(lane.phase, pol.id, -1)}
-                                          aria-label={`Move ${pol.name} earlier`}
-                                          className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white disabled:opacity-30"
-                                        >
-                                          <ArrowLeft className="w-3 h-3" />
-                                        </button>
-                                        <button
-                                          type="button"
-                                          disabled={idx === phasePolicies.length - 1}
-                                          onClick={() => handleMovePolicy(lane.phase, pol.id, 1)}
-                                          aria-label={`Move ${pol.name} later`}
-                                          className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white disabled:opacity-30"
-                                        >
-                                          <ArrowRight className="w-3 h-3" />
-                                        </button>
+                                        {!readOnly && (
+                                          <>
+                                            <button
+                                              type="button"
+                                              disabled={idx === 0}
+                                              onClick={() => handleMovePolicy(lane.phase, pol.id, -1)}
+                                              aria-label={`Move ${pol.name} earlier`}
+                                              className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white disabled:opacity-30"
+                                            >
+                                              <ArrowLeft className="w-3 h-3" />
+                                            </button>
+                                            <button
+                                              type="button"
+                                              disabled={idx === phasePolicies.length - 1}
+                                              onClick={() => handleMovePolicy(lane.phase, pol.id, 1)}
+                                              aria-label={`Move ${pol.name} later`}
+                                              className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white disabled:opacity-30"
+                                            >
+                                              <ArrowRight className="w-3 h-3" />
+                                            </button>
+                                          </>
+                                        )}
                                         <button
                                           type="button"
                                           onClick={() => handleOpenEditPolicy(pol)}
-                                          aria-label={`Configure ${pol.name}`}
+                                          aria-label={readOnly ? `Inspect ${pol.name}` : `Configure ${pol.name}`}
                                           className="p-1 rounded text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50"
                                         >
                                           <SlidersHorizontal className="w-3 h-3" />
                                         </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => handleDeletePolicy(pol.id)}
-                                          aria-label={`Remove ${pol.name}`}
-                                          className="p-1 rounded text-slate-400 hover:text-red-600 dark:hover:text-red-400"
-                                        >
-                                          <Trash2 className="w-3 h-3" />
-                                        </button>
+                                        {!readOnly && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleDeletePolicy(pol.id)}
+                                            aria-label={`Remove ${pol.name}`}
+                                            className="p-1 rounded text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                                          >
+                                            <Trash2 className="w-3 h-3" />
+                                          </button>
+                                        )}
                                       </div>
                                     </div>
                                   </div>
 
-                                  <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                                  {!readOnly && (
+                                    <>
+                                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
 
-                                  {/* Trailing "+" Insert / Drop Slot */}
-                                  <button
-                                    type="button"
-                                    onClick={() => handleOpenCatalog(lane.phase, idx + 1)}
-                                    onDragOver={(e) => {
-                                      e.preventDefault();
-                                      setDropTarget({ phase: lane.phase, index: idx + 1 });
-                                    }}
-                                    onDragLeave={() => setDropTarget(null)}
-                                    onDrop={(e) => {
-                                      e.preventDefault();
-                                      handleDropPolicyAt(lane.phase, idx + 1);
-                                    }}
-                                    aria-label={`Insert policy after ${pol.name}`}
-                                    title={`Click to add or drop a policy after ${pol.name}`}
-                                    className={`w-7 h-7 rounded-full border-2 border-dashed flex items-center justify-center transition-all shrink-0 ${
-                                      dropTarget?.phase === lane.phase && dropTarget?.index === idx + 1
-                                        ? 'border-indigo-600 bg-indigo-600 text-white scale-125 ring-4 ring-indigo-300/60'
-                                        : 'border-indigo-400 dark:border-indigo-500 bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-600 hover:text-white hover:border-indigo-600'
-                                    }`}
-                                  >
-                                    <Plus className="w-3.5 h-3.5" />
-                                  </button>
+                                      {/* Trailing "+" Insert / Drop Slot */}
+                                      <button
+                                        type="button"
+                                        onClick={() => handleOpenCatalog(lane.phase, idx + 1)}
+                                        onDragOver={(e) => {
+                                          e.preventDefault();
+                                          setDropTarget({ phase: lane.phase, index: idx + 1 });
+                                        }}
+                                        onDragLeave={() => setDropTarget(null)}
+                                        onDrop={(e) => {
+                                          e.preventDefault();
+                                          handleDropPolicyAt(lane.phase, idx + 1);
+                                        }}
+                                        aria-label={`Insert policy after ${pol.name}`}
+                                        title={`Click to add or drop a policy after ${pol.name}`}
+                                        className={`w-7 h-7 rounded-full border-2 border-dashed flex items-center justify-center transition-all shrink-0 ${
+                                          dropTarget?.phase === lane.phase && dropTarget?.index === idx + 1
+                                            ? 'border-indigo-600 bg-indigo-600 text-white scale-125 ring-4 ring-indigo-300/60'
+                                            : 'border-indigo-400 dark:border-indigo-500 bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-600 hover:text-white hover:border-indigo-600'
+                                        }`}
+                                      >
+                                        <Plus className="w-3.5 h-3.5" />
+                                      </button>
+                                    </>
+                                  )}
                                 </React.Fragment>
                               );
                             })}
@@ -1468,7 +1504,9 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
                 <button
                   key={opt.mode}
                   type="button"
+                  disabled={readOnly}
                   onClick={() => {
+                    if (readOnly) return;
                     onUpdateApi(
                       api.id,
                       (curr) => ({ ...curr, flowExecutionMode: opt.mode }),
@@ -1476,7 +1514,7 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
                     );
                     setOutOfSync(true);
                   }}
-                  className={`text-left p-5 rounded-xl border-2 transition-colors ${
+                  className={`text-left p-5 rounded-xl border-2 transition-colors disabled:cursor-default ${
                     selected
                       ? 'border-indigo-600 bg-indigo-50/50 dark:bg-indigo-950/30'
                       : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
@@ -1515,91 +1553,101 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
             </div>
           </div>
 
-          <form
-            onSubmit={handleAddResource}
-            className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 rounded-lg p-4"
-          >
-            <div className="md:col-span-3">
-              <label htmlFor="res-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Resource Name
-              </label>
-              <input
-                id="res-name"
-                type="text"
-                value={newResName}
-                onChange={(e) => setNewResName(e.target.value)}
-                placeholder="e.g. redis-session-store"
-                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-              />
-            </div>
-            <div className="md:col-span-3">
-              <label htmlFor="res-type" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Plugin Type
-              </label>
-              <select
-                id="res-type"
-                value={newResType}
-                onChange={(e) => setNewResType(e.target.value as ApiResourceItem['type'])}
-                className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-              >
-                <option value="oauth2-am-resource">OAuth2 / OIDC Resource</option>
-                <option value="cache-redis">Redis Cache Resource</option>
-                <option value="confluent-schema-registry">Confluent Schema Registry (Avro/Proto)</option>
-                <option value="keycloak-adapter">Keycloak Adapter</option>
-              </select>
-            </div>
-            <div className="md:col-span-4">
-              <label htmlFor="res-endpoint" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Endpoint URI
-              </label>
-              <input
-                id="res-endpoint"
-                type="text"
-                value={newResEndpoint}
-                onChange={(e) => setNewResEndpoint(e.target.value)}
-                placeholder="rediss://cache.aegisgate.mesh:6379/1"
-                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-              />
-            </div>
-            <div className="md:col-span-2">
-              <button
-                type="submit"
-                className="w-full px-3 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
-              >
-                Add Resource
-              </button>
-            </div>
-          </form>
-
-          <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
-            {api.apiResources.map((res) => (
-              <div key={res.id} className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-                <div>
-                  <p className="font-semibold text-slate-900 dark:text-slate-100">{res.name}</p>
-                  <p className="font-mono text-slate-500 dark:text-slate-400">
-                    {res.type} · {res.endpoint}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onUpdateApi(
-                      api.id,
-                      (curr) => ({
-                        ...curr,
-                        apiResources: curr.apiResources.filter((r) => r.id !== res.id),
-                      }),
-                      `Removed resource "${res.name}"`
-                    );
-                    setOutOfSync(true);
-                  }}
-                  aria-label={`Delete resource ${res.name}`}
-                  className="p-1.5 text-slate-400 hover:text-red-600"
+          {!readOnly && (
+            <form
+              onSubmit={handleAddResource}
+              className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 rounded-lg p-4"
+            >
+              <div className="md:col-span-3">
+                <label htmlFor="res-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Resource Name
+                </label>
+                <input
+                  id="res-name"
+                  type="text"
+                  value={newResName}
+                  onChange={(e) => setNewResName(e.target.value)}
+                  placeholder="e.g. redis-session-store"
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-3">
+                <label htmlFor="res-type" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Plugin Type
+                </label>
+                <select
+                  id="res-type"
+                  value={newResType}
+                  onChange={(e) => setNewResType(e.target.value as ApiResourceItem['type'])}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  <option value="oauth2-am-resource">OAuth2 / OIDC Resource</option>
+                  <option value="cache-redis">Redis Cache Resource</option>
+                  <option value="confluent-schema-registry">Confluent Schema Registry (Avro/Proto)</option>
+                  <option value="keycloak-adapter">Keycloak Adapter</option>
+                </select>
+              </div>
+              <div className="md:col-span-4">
+                <label htmlFor="res-endpoint" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Endpoint URI
+                </label>
+                <input
+                  id="res-endpoint"
+                  type="text"
+                  value={newResEndpoint}
+                  onChange={(e) => setNewResEndpoint(e.target.value)}
+                  placeholder="rediss://cache.aegisgate.mesh:6379/1"
+                  className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <button
+                  type="submit"
+                  className="w-full px-3 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+                >
+                  Add Resource
                 </button>
               </div>
-            ))}
+            </form>
+          )}
+
+          <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
+            {api.apiResources.length === 0 ? (
+              <p className="p-6 text-xs text-center text-slate-500 dark:text-slate-400">
+                No policy resources configured.
+              </p>
+            ) : (
+              api.apiResources.map((res) => (
+                <div key={res.id} className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div>
+                    <p className="font-semibold text-slate-900 dark:text-slate-100">{res.name}</p>
+                    <p className="font-mono text-slate-500 dark:text-slate-400">
+                      {res.type} · {res.endpoint}
+                    </p>
+                  </div>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onUpdateApi(
+                          api.id,
+                          (curr) => ({
+                            ...curr,
+                            apiResources: curr.apiResources.filter((r) => r.id !== res.id),
+                          }),
+                          `Removed resource "${res.name}"`
+                        );
+                        setOutOfSync(true);
+                      }}
+                      aria-label={`Delete resource ${res.name}`}
+                      className="p-1.5 text-slate-400 hover:text-red-600"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
           </div>
         </section>
       )}
@@ -1619,86 +1667,96 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
             </div>
           </div>
 
-          <form
-            onSubmit={handleAddProperty}
-            className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 rounded-lg p-4"
-          >
-            <div className="md:col-span-4">
-              <label htmlFor="prop-key" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Property Key
-              </label>
-              <input
-                id="prop-key"
-                type="text"
-                value={newPropKey}
-                onChange={(e) => setNewPropKey(e.target.value)}
-                placeholder="e.g. xml.root_namespace"
-                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-              />
-            </div>
-            <div className="md:col-span-4">
-              <label htmlFor="prop-val" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Value
-              </label>
-              <input
-                id="prop-val"
-                type="text"
-                value={newPropVal}
-                onChange={(e) => setNewPropVal(e.target.value)}
-                placeholder="urn:aegis:clearing:v2"
-                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-              />
-            </div>
-            <div className="md:col-span-2 pb-1.5">
-              <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+          {!readOnly && (
+            <form
+              onSubmit={handleAddProperty}
+              className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 rounded-lg p-4"
+            >
+              <div className="md:col-span-4">
+                <label htmlFor="prop-key" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Property Key
+                </label>
                 <input
-                  type="checkbox"
-                  checked={newPropEncrypted}
-                  onChange={(e) => setNewPropEncrypted(e.target.checked)}
+                  id="prop-key"
+                  type="text"
+                  value={newPropKey}
+                  onChange={(e) => setNewPropKey(e.target.value)}
+                  placeholder="e.g. xml.root_namespace"
+                  className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                 />
-                Encrypt
-              </label>
-            </div>
-            <div className="md:col-span-2">
-              <button
-                type="submit"
-                className="w-full px-3 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
-              >
-                Save Property
-              </button>
-            </div>
-          </form>
-
-          <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
-            {api.apiProperties.map((prop) => (
-              <div key={prop.key} className="px-4 py-3 flex items-center justify-between gap-3 text-xs font-mono">
-                <div>
-                  <span className="font-semibold text-indigo-700 dark:text-indigo-400">{prop.key}</span>
-                  <span className="text-slate-400 mx-2">=</span>
-                  <span className="text-slate-700 dark:text-slate-300">
-                    {prop.encrypted ? '•••••••••••• (encrypted)' : prop.value}
-                  </span>
-                </div>
+              </div>
+              <div className="md:col-span-4">
+                <label htmlFor="prop-val" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Value
+                </label>
+                <input
+                  id="prop-val"
+                  type="text"
+                  value={newPropVal}
+                  onChange={(e) => setNewPropVal(e.target.value)}
+                  placeholder="urn:aegis:clearing:v2"
+                  className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2 pb-1.5">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={newPropEncrypted}
+                    onChange={(e) => setNewPropEncrypted(e.target.checked)}
+                  />
+                  Encrypt
+                </label>
+              </div>
+              <div className="md:col-span-2">
                 <button
-                  type="button"
-                  onClick={() => {
-                    onUpdateApi(
-                      api.id,
-                      (curr) => ({
-                        ...curr,
-                        apiProperties: curr.apiProperties.filter((p) => p.key !== prop.key),
-                      }),
-                      `Deleted property "${prop.key}"`
-                    );
-                    setOutOfSync(true);
-                  }}
-                  aria-label={`Delete property ${prop.key}`}
-                  className="p-1 text-slate-400 hover:text-red-600"
+                  type="submit"
+                  className="w-full px-3 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  Save Property
                 </button>
               </div>
-            ))}
+            </form>
+          )}
+
+          <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
+            {api.apiProperties.length === 0 ? (
+              <p className="p-6 text-xs text-center text-slate-500 dark:text-slate-400">
+                No API properties defined.
+              </p>
+            ) : (
+              api.apiProperties.map((prop) => (
+                <div key={prop.key} className="px-4 py-3 flex items-center justify-between gap-3 text-xs font-mono">
+                  <div>
+                    <span className="font-semibold text-indigo-700 dark:text-indigo-400">{prop.key}</span>
+                    <span className="text-slate-400 mx-2">=</span>
+                    <span className="text-slate-700 dark:text-slate-300">
+                      {prop.encrypted ? '•••••••••••• (encrypted)' : prop.value}
+                    </span>
+                  </div>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onUpdateApi(
+                          api.id,
+                          (curr) => ({
+                            ...curr,
+                            apiProperties: curr.apiProperties.filter((p) => p.key !== prop.key),
+                          }),
+                          `Deleted property "${prop.key}"`
+                        );
+                        setOutOfSync(true);
+                      }}
+                      aria-label={`Delete property ${prop.key}`}
+                      className="p-1 text-slate-400 hover:text-red-600"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
           </div>
         </section>
       )}
@@ -2058,15 +2116,17 @@ export const PolicyStudioSection: React.FC<PolicyStudioSectionProps> = ({
                     onClick={() => setDrawerMode('closed')}
                     className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
-                    Cancel
+                    {readOnly ? 'Close' : 'Cancel'}
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleSavePolicyDrawer}
-                    className="px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
-                  >
-                    {editingPolicyId ? 'Update policy' : 'Add policy'}
-                  </button>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      onClick={handleSavePolicyDrawer}
+                      className="px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+                    >
+                      {editingPolicyId ? 'Update policy' : 'Add policy'}
+                    </button>
+                  )}
                 </div>
               </>
             )}

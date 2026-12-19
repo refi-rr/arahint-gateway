@@ -35,11 +35,13 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
   const [newRpm, setNewRpm] = useState(600);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const visibleServices =
-    role === 'admin' ? services : services.filter((s) => s.tenantId === activeTenantId);
+  const isAdmin = role === 'admin';
+  const visibleServices = services;
   const totalRoutes = visibleServices.reduce((sum, s) => sum + s.routes.length, 0);
-  const pqcProtectedCount = visibleServices.filter((s) =>
-    s.pqcCipherSuite.toUpperCase().includes('ML-KEM') || s.pqcCipherSuite.toUpperCase().includes('MLKEM')
+  const pqcProtectedCount = visibleServices.filter(
+    (s) =>
+      s.pqcCipherSuite.toUpperCase().includes('ML-KEM') ||
+      s.pqcCipherSuite.toUpperCase().includes('MLKEM')
   ).length;
   const activeTenant = tenants.find((t) => t.id === activeTenantId) || tenants[0];
 
@@ -68,15 +70,14 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
       <section aria-label="Gateway summary metrics" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            {role === 'admin' ? 'Registered Tenants' : 'Active Tenant'}
+            Registered Tenants
           </p>
           <p className="mt-2 text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums truncate">
-            {role === 'admin' ? tenants.length : activeTenant?.name || 'None'}
+            {tenants.length}
           </p>
           <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-            {role === 'admin'
-              ? `${tenants.filter((t) => t.status === 'active').length} active organizations`
-              : `${activeTenant?.plan || 'growth'} plan · ${activeTenant?.rateLimitRpm || 600} rpm cap`}
+            {tenants.filter((t) => t.status === 'active').length} active organizations
+            {activeTenant ? ` · Scope: ${activeTenant.slug}` : ''}
           </p>
         </div>
 
@@ -99,10 +100,12 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
           <p className="mt-2 text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
             {visibleServices.length > 0
               ? `${Math.round((pqcProtectedCount / visibleServices.length) * 100)}%`
-              : '100%'}
+              : '—'}
           </p>
           <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-            Post-quantum TLS protection active
+            {visibleServices.length > 0
+              ? 'Post-quantum TLS protection active'
+              : 'No services registered yet'}
           </p>
         </div>
 
@@ -124,14 +127,14 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-4 px-6 py-4 border-b border-slate-200 dark:border-slate-800">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              {role === 'admin' ? 'Multi-Tenant Organizations' : 'Tenant Workspace Summary'}
+              Multi-Tenant Organizations
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               Each tenant gets its own isolated URL prefix, access control, encryption profile, and interactive API documentation.
             </p>
           </div>
           <div className="flex items-center gap-2">
-            {role === 'admin' && (
+            {isAdmin && (
               <button
                 type="button"
                 onClick={() => setShowTenantForm((v) => !v)}
@@ -241,54 +244,69 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
-              {(role === 'admin' ? tenants : tenants.filter((t) => t.id === activeTenantId)).map((tenant) => {
-                const svcCount = services.filter((s) => s.tenantId === tenant.id).length;
-                const isSelected = tenant.id === activeTenantId;
-                return (
-                  <tr
-                    key={tenant.id}
-                    className={`transition-colors ${
-                      isSelected
-                        ? 'bg-blue-50/50 dark:bg-blue-950/20'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
-                    }`}
-                  >
-                    <td className="py-3.5 px-6">
-                      <div className="font-medium text-slate-900 dark:text-slate-100">{tenant.name}</div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        {tenant.plan} · {tenant.status}
-                      </div>
-                    </td>
-                    <td className="py-3.5 px-4 font-mono text-xs text-slate-700 dark:text-slate-300">
-                      /t/{tenant.slug}/*
-                    </td>
-                    <td className="py-3.5 px-4 text-xs text-slate-700 dark:text-slate-300">
-                      <span className="inline-flex items-center gap-1.5">
-                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                        {PQC_LABELS[tenant.pqcProfile]}
-                      </span>
-                    </td>
-                    <td className="py-3.5 px-4 text-right font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
-                      {svcCount}
-                    </td>
-                    <td className="py-3.5 px-4 text-right font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
-                      {tenant.rateLimitRpm.toLocaleString()} rpm
-                    </td>
-                    <td className="py-3.5 px-6 text-right">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSelectTenant(tenant.id);
-                          onNavigate('developer_portal');
-                        }}
-                        className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
-                      >
-                        View Docs
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
+              {tenants.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-12 px-6 text-center">
+                    <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                      No tenant organizations configured yet
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                      {isAdmin
+                        ? 'Click "Add Tenant" above to provision your first organization and begin importing OpenAPI services.'
+                        : 'No organizations have been provisioned by an administrator yet.'}
+                    </p>
+                  </td>
+                </tr>
+              ) : (
+                tenants.map((tenant) => {
+                  const svcCount = services.filter((s) => s.tenantId === tenant.id).length;
+                  const isSelected = tenant.id === activeTenantId;
+                  return (
+                    <tr
+                      key={tenant.id}
+                      className={`transition-colors ${
+                        isSelected
+                          ? 'bg-blue-50/50 dark:bg-blue-950/20'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                      }`}
+                    >
+                      <td className="py-3.5 px-6">
+                        <div className="font-medium text-slate-900 dark:text-slate-100">{tenant.name}</div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          {tenant.plan} · {tenant.status}
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-4 font-mono text-xs text-slate-700 dark:text-slate-300">
+                        /t/{tenant.slug}/*
+                      </td>
+                      <td className="py-3.5 px-4 text-xs text-slate-700 dark:text-slate-300">
+                        <span className="inline-flex items-center gap-1.5">
+                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                          {PQC_LABELS[tenant.pqcProfile]}
+                        </span>
+                      </td>
+                      <td className="py-3.5 px-4 text-right font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
+                        {svcCount}
+                      </td>
+                      <td className="py-3.5 px-4 text-right font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
+                        {tenant.rateLimitRpm.toLocaleString()} rpm
+                      </td>
+                      <td className="py-3.5 px-6 text-right">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectTenant(tenant.id);
+                            onNavigate('developer_portal');
+                          }}
+                          className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
+                        >
+                          View Docs
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>

@@ -42,18 +42,10 @@ export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
   onCreateOAuthClient,
   onRevokeOAuthClient,
 }) => {
+  const isAdmin = role === 'admin';
   const activeTenant = tenants.find((t) => t.id === activeTenantId) || tenants[0];
-  const visibleServices = useMemo(
-    () => (role === 'admin' ? services : services.filter((s) => s.tenantId === activeTenantId)),
-    [role, services, activeTenantId]
-  );
-  const visibleClients = useMemo(
-    () =>
-      role === 'admin'
-        ? oauthClients
-        : oauthClients.filter((c) => c.tenantId === activeTenantId),
-    [role, oauthClients, activeTenantId]
-  );
+  const visibleServices = services;
+  const visibleClients = oauthClients;
 
   const [meshSvcId, setMeshSvcId] = useState(visibleServices[0]?.id || '');
   const activeMeshSvc =
@@ -124,11 +116,12 @@ export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
               </label>
               <select
                 id="pqc-profile-select"
+                disabled={!isAdmin}
                 value={activeTenant.pqcProfile}
                 onChange={(e) =>
                   onUpdateTenantPqc(activeTenant.id, e.target.value as PqcProfile)
                 }
-                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60 disabled:cursor-not-allowed"
               >
                 <option value="hybrid_x25519_mlkem768">Hybrid X25519 + ML-KEM-768 (Recommended)</option>
                 <option value="strict_mlkem1024">Strict ML-KEM-1024 + ML-DSA-87 (CNSA 2.0)</option>
@@ -325,12 +318,13 @@ export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
                 </div>
                 <button
                   type="button"
+                  disabled={!isAdmin}
                   onClick={() =>
                     onUpdateServiceMesh(activeMeshSvc.id, {
                       meshMtlsEnabled: !activeMeshSvc.meshMtlsEnabled,
                     })
                   }
-                  className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
                     activeMeshSvc.meshMtlsEnabled
                       ? 'border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/30'
                       : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400'
@@ -351,12 +345,13 @@ export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
                 </div>
                 <button
                   type="button"
+                  disabled={!isAdmin}
                   onClick={() =>
                     onUpdateServiceMesh(activeMeshSvc.id, {
                       oauthRequired: !activeMeshSvc.oauthRequired,
                     })
                   }
-                  className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
                     activeMeshSvc.oauthRequired
                       ? 'border-blue-300 dark:border-blue-800 text-blue-700 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/30'
                       : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400'
@@ -381,6 +376,7 @@ export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
                 <input
                   id="canary-weight-slider"
                   type="range"
+                  disabled={!isAdmin}
                   min={0}
                   max={50}
                   step={5}
@@ -390,7 +386,7 @@ export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
                       canaryWeightPercent: Number(e.target.value),
                     })
                   }
-                  className="w-full accent-blue-700"
+                  className="w-full accent-blue-700 disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
             </div>
@@ -412,68 +408,73 @@ export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
           </div>
         </div>
 
-        <form
-          onSubmit={handleIssueClient}
-          className="px-6 py-4 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
-        >
-          <div className="md:col-span-4">
-            <label htmlFor="oauth-app-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              Application Name
-            </label>
-            <input
-              id="oauth-app-name"
-              type="text"
-              value={clientName}
-              onChange={(e) => setClientName(e.target.value)}
-              placeholder="e.g. Partner Checkout SDK"
-              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-            />
-          </div>
-          <div className="md:col-span-5">
-            <label htmlFor="oauth-scopes" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              Allowed Scopes (comma-separated)
-            </label>
-            <input
-              id="oauth-scopes"
-              type="text"
-              value={clientScopes}
-              onChange={(e) => setClientScopes(e.target.value)}
-              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-            />
-          </div>
-          <div className="md:col-span-3">
-            <button
-              type="submit"
-              className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 text-white hover:bg-blue-800 transition-colors whitespace-nowrap"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Issue OAuth2 Client
-            </button>
-          </div>
-          {clientError && <p className="md:col-span-12 text-xs text-red-600 dark:text-red-400">{clientError}</p>}
-          {oneTimeSecret && (
-            <div className="md:col-span-12 flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-xs">
-              <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200">
-                <ShieldAlert className="w-4 h-4 shrink-0" />
-                <span>
-                  One-time Client Secret (copy now):{' '}
-                  <code className="font-mono font-semibold">{oneTimeSecret}</code>
-                </span>
-              </div>
+        {isAdmin && (
+          <form
+            onSubmit={handleIssueClient}
+            className="px-6 py-4 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
+          >
+            <div className="md:col-span-4">
+              <label htmlFor="oauth-app-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Application Name
+              </label>
+              <input
+                id="oauth-app-name"
+                type="text"
+                disabled={!activeTenant}
+                value={clientName}
+                onChange={(e) => setClientName(e.target.value)}
+                placeholder={activeTenant ? 'e.g. Partner Checkout SDK' : 'Create a tenant first'}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 disabled:opacity-60"
+              />
+            </div>
+            <div className="md:col-span-5">
+              <label htmlFor="oauth-scopes" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Allowed Scopes (comma-separated)
+              </label>
+              <input
+                id="oauth-scopes"
+                type="text"
+                disabled={!activeTenant}
+                value={clientScopes}
+                onChange={(e) => setClientScopes(e.target.value)}
+                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 disabled:opacity-60"
+              />
+            </div>
+            <div className="md:col-span-3">
               <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(oneTimeSecret);
-                  setCopiedSecret(true);
-                }}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-amber-400 dark:border-amber-700 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                type="submit"
+                disabled={!activeTenant}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 text-white hover:bg-blue-800 transition-colors whitespace-nowrap disabled:opacity-50"
               >
-                <Copy className="w-3 h-3" />
-                {copiedSecret ? 'Copied' : 'Copy Secret'}
+                <Plus className="w-3.5 h-3.5" />
+                Issue OAuth2 Client
               </button>
             </div>
-          )}
-        </form>
+            {clientError && <p className="md:col-span-12 text-xs text-red-600 dark:text-red-400">{clientError}</p>}
+            {oneTimeSecret && (
+              <div className="md:col-span-12 flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-xs">
+                <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200">
+                  <ShieldAlert className="w-4 h-4 shrink-0" />
+                  <span>
+                    One-time Client Secret (copy now):{' '}
+                    <code className="font-mono font-semibold">{oneTimeSecret}</code>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(oneTimeSecret);
+                    setCopiedSecret(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-amber-400 dark:border-amber-700 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                >
+                  <Copy className="w-3 h-3" />
+                  {copiedSecret ? 'Copied' : 'Copy Secret'}
+                </button>
+              </div>
+            )}
+          </form>
+        )}
 
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
@@ -488,46 +489,56 @@ export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-              {visibleClients.map((client) => (
-                <tr key={client.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                  <td className="py-3 px-6 font-medium text-slate-900 dark:text-slate-100">
-                    {client.name}
-                  </td>
-                  <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-300">
-                    {client.clientIdPublic}
-                  </td>
-                  <td className="py-3 px-4 font-mono text-slate-500 dark:text-slate-400">
-                    {client.secretPrefix}
-                  </td>
-                  <td className="py-3 px-4 font-mono text-slate-600 dark:text-slate-400">
-                    {client.scopes.join(', ')}
-                  </td>
-                  <td className="py-3 px-4">
-                    <span
-                      className={
-                        client.status === 'active'
-                          ? 'text-emerald-700 dark:text-emerald-400 font-medium'
-                          : 'text-red-600 dark:text-red-400 font-medium'
-                      }
-                    >
-                      {client.status === 'active' ? 'Active' : 'Revoked'}
-                    </span>
-                  </td>
-                  <td className="py-3 px-6 text-right">
-                    {client.status === 'active' ? (
-                      <button
-                        type="button"
-                        onClick={() => onRevokeOAuthClient(client.id)}
-                        className="text-red-600 dark:text-red-400 font-medium hover:underline"
-                      >
-                        Revoke
-                      </button>
-                    ) : (
-                      <span className="text-slate-400">Locked</span>
-                    )}
+              {visibleClients.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-10 px-6 text-center text-slate-500 dark:text-slate-400">
+                    No OAuth2 client applications registered yet.
                   </td>
                 </tr>
-              ))}
+              ) : (
+                visibleClients.map((client) => (
+                  <tr key={client.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                    <td className="py-3 px-6 font-medium text-slate-900 dark:text-slate-100">
+                      {client.name}
+                    </td>
+                    <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-300">
+                      {client.clientIdPublic}
+                    </td>
+                    <td className="py-3 px-4 font-mono text-slate-500 dark:text-slate-400">
+                      {client.secretPrefix}
+                    </td>
+                    <td className="py-3 px-4 font-mono text-slate-600 dark:text-slate-400">
+                      {client.scopes.join(', ')}
+                    </td>
+                    <td className="py-3 px-4">
+                      <span
+                        className={
+                          client.status === 'active'
+                            ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                            : 'text-red-600 dark:text-red-400 font-medium'
+                        }
+                      >
+                        {client.status === 'active' ? 'Active' : 'Revoked'}
+                      </span>
+                    </td>
+                    <td className="py-3 px-6 text-right">
+                      {!isAdmin ? (
+                        <span className="text-slate-400">Read-only</span>
+                      ) : client.status === 'active' ? (
+                        <button
+                          type="button"
+                          onClick={() => onRevokeOAuthClient(client.id)}
+                          className="text-red-600 dark:text-red-400 font-medium hover:underline"
+                        >
+                          Revoke
+                        </button>
+                      ) : (
+                        <span className="text-slate-400">Locked</span>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>

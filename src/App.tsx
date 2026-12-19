@@ -9,6 +9,7 @@ import {
   ChevronsRight,
   Cloud,
   ExternalLink,
+  Eye,
   FileJson,
   HelpCircle,
   Home,
@@ -20,15 +21,15 @@ import {
   RefreshCw,
   Rocket,
   Settings,
+  Shield,
   ShieldCheck,
   Sun,
-  User as UserIcon,
   X,
 } from 'lucide-react';
 import { ApiAnalyticsAuditSection } from './components/ApiAnalyticsAuditSection';
 import { ApiDesignPlansSection } from './components/ApiDesignPlansSection';
 import { ApiProxyGeneralSection } from './components/ApiProxyGeneralSection';
-import { AuthModal } from './components/AuthModal';
+import { AuthGatePage } from './components/AuthGatePage';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { GlobalConsoleViews } from './components/GlobalConsoleViews';
 import { InteractiveDocsPortal } from './components/InteractiveDocsPortal';
@@ -39,24 +40,20 @@ import { RustBlueprintSection } from './components/RustBlueprintSection';
 import { ServicesOpenApiSection } from './components/ServicesOpenApiSection';
 import { TrafficControlSection } from './components/TrafficControlSection';
 import {
-  SEED_AUDIT_EVENTS,
-  SEED_BROADCAST_MESSAGES,
-  SEED_GATEWAY_LOGS,
-  SEED_OAUTH_CLIENTS,
-  SEED_SERVICES,
-  SEED_TENANTS,
-} from './data/seedData';
-import {
   auth,
+  AuthenticatedSession,
   deleteServiceInFirestore,
-  ensureUserProfileAndTenant,
   fetchFirestoreWorkspace,
-  isVerifiedAdminUser,
   logoutUser,
+  resolveAuthenticatedSession,
+  revokeOAuthClientInFirestore,
+  saveAuditEventToFirestore,
+  saveBroadcastMessageToFirestore,
   saveOAuthClientToFirestore,
   saveServiceToFirestore,
   saveTenantToFirestore,
   updateServicePolicyInFirestore,
+  updateTenantPqcInFirestore,
 } from './lib/firebase';
 import {
   ApiSubSection,
@@ -137,7 +134,7 @@ const API_NAV_GROUPS: ApiNavGroup[] = [
 ];
 
 function GatewayWorkspace() {
-  const [primarySection, setPrimarySection] = useState<PrimarySection>('apis');
+  const [primarySection, setPrimarySection] = useState<PrimarySection>('dashboard');
   const [apiCatalogMode, setApiCatalogMode] = useState(false);
   const [apiSubSection, setApiSubSection] = useState<ApiSubSection>('design');
   const [environment, setEnvironment] = useState<EnvironmentId>('prod');
@@ -145,22 +142,22 @@ function GatewayWorkspace() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [darkMode, setDarkMode] = useState(false);
 
-  // Auth & RBAC state
+  // Production Auth & RBAC state (strictly enforced by Firebase Auth + Firestore)
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [role, setRole] = useState<UserRole>('admin');
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [session, setSession] = useState<AuthenticatedSession | null>(null);
+  const [role, setRole] = useState<UserRole>('readonly');
 
-  // Core Gateway state (seeded deterministically, synced live with Firestore when authenticated)
-  const [tenants, setTenants] = useState<Tenant[]>(SEED_TENANTS);
-  const [activeTenantId, setActiveTenantId] = useState<string>(SEED_TENANTS[0].id);
-  const [services, setServices] = useState<GatewayService[]>(SEED_SERVICES);
-  const [selectedApiId, setSelectedApiId] = useState<string>(SEED_SERVICES[0].id);
-  const [oauthClients, setOauthClients] = useState<OAuthClientRecord[]>(SEED_OAUTH_CLIENTS);
-  const [auditEvents, setAuditEvents] = useState<AuditEventRecord[]>(SEED_AUDIT_EVENTS);
-  const [gatewayLogs, setGatewayLogs] = useState<GatewayLogEntry[]>(SEED_GATEWAY_LOGS);
-  const [broadcastMessages, setBroadcastMessages] =
-    useState<BroadcastMessage[]>(SEED_BROADCAST_MESSAGES);
+  // Core Gateway state (zero dummy data — hydrated strictly from Firestore)
+  const [tenants, setTenants] = useState<Tenant[]>([]);
+  const [activeTenantId, setActiveTenantId] = useState<string>('');
+  const [services, setServices] = useState<GatewayService[]>([]);
+  const [selectedApiId, setSelectedApiId] = useState<string>('');
+  const [oauthClients, setOauthClients] = useState<OAuthClientRecord[]>([]);
+  const [auditEvents, setAuditEvents] = useState<AuditEventRecord[]>([]);
+  const [gatewayLogs, setGatewayLogs] = useState<GatewayLogEntry[]>([]);
+  const [broadcastMessages, setBroadcastMessages] = useState<BroadcastMessage[]>([]);
   const [docsFocusServiceId, setDocsFocusServiceId] = useState<string | null>(null);
   const [recentlyImportedApiId, setRecentlyImportedApiId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -171,28 +168,45 @@ function GatewayWorkspace() {
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
+      if (!user) {
+        setFirebaseUser(null);
+        setSession(null);
+        setRole('readonly');
+        setTenants([]);
+        setActiveTenantId('');
+        setServices([]);
+        setSelectedApiId('');
+        setOauthClients([]);
+        setAuditEvents([]);
+        setGatewayLogs([]);
+        setBroadcastMessages([]);
+        setWorkspaceLoading(false);
+        setAuthReady(true);
+        return;
+      }
+
       setFirebaseUser(user);
-      setAuthReady(true);
-      if (!user) return;
+      setWorkspaceLoading(true);
 
       try {
-        const isAdmin = isVerifiedAdminUser(user);
-        setRole(isAdmin ? 'admin' : 'tenant');
-        await ensureUserProfileAndTenant(user);
-        const cloud = await fetchFirestoreWorkspace(user, isAdmin);
-        if (cloud.tenants.length > 0) {
-          setTenants(cloud.tenants);
-          setActiveTenantId(cloud.tenants[0].id);
-        }
-        if (cloud.services.length > 0) {
-          setServices(cloud.services);
-          setSelectedApiId(cloud.services[0].id);
-        }
-        if (cloud.oauthClients.length > 0) {
-          setOauthClients(cloud.oauthClients);
-        }
+        const resolved = await resolveAuthenticatedSession(user);
+        setSession(resolved);
+        setRole(resolved.role);
+        setAuthReady(true);
+
+        const cloud = await fetchFirestoreWorkspace(user);
+        setTenants(cloud.tenants);
+        setActiveTenantId(cloud.tenants[0]?.id || '');
+        setServices(cloud.services);
+        setSelectedApiId(cloud.services[0]?.id || '');
+        setOauthClients(cloud.oauthClients);
+        setAuditEvents(cloud.auditEvents);
+        setBroadcastMessages(cloud.broadcastMessages);
       } catch (err) {
         console.warn('Firestore workspace sync notice:', err);
+        setAuthReady(true);
+      } finally {
+        setWorkspaceLoading(false);
       }
     });
     return unsub;
@@ -205,22 +219,14 @@ function GatewayWorkspace() {
     }, 4500);
   };
 
-  const canWriteCloud = Boolean(firebaseUser && firebaseUser.emailVerified);
-  const currentActor = firebaseUser?.email || (role === 'admin' ? 'admin@aegisgate.io' : 'tenant-ops@aegisgate.io');
+  const isAdmin = role === 'admin' && Boolean(session?.canMutate) && Boolean(firebaseUser);
+  const currentActor = session?.email || firebaseUser?.email || 'authenticated-user';
 
-  const scopedServices = useMemo(() => {
-    return role === 'admin'
-      ? services
-      : services.filter((s) => s.tenantId === activeTenantId);
-  }, [services, role, activeTenantId]);
+  const scopedServices = useMemo(() => services, [services]);
 
   const activeApi = useMemo(() => {
-    return (
-      scopedServices.find((s) => s.id === selectedApiId) ||
-      scopedServices[0] ||
-      services[0]
-    );
-  }, [scopedServices, selectedApiId, services]);
+    return scopedServices.find((s) => s.id === selectedApiId) || scopedServices[0];
+  }, [scopedServices, selectedApiId]);
 
   const appendAudit = (
     event: string,
@@ -228,6 +234,7 @@ function GatewayWorkspace() {
     detail: string,
     api?: GatewayService
   ) => {
+    if (!isAdmin) return;
     const record: AuditEventRecord = {
       id: `aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
       apiId: api?.id,
@@ -240,6 +247,9 @@ function GatewayWorkspace() {
       detail,
     };
     setAuditEvents((prev) => [record, ...prev]);
+    void saveAuditEventToFirestore(record).catch((err) =>
+      console.warn('Audit event persistence warning:', err)
+    );
   };
 
   const handleUpdateApi = (
@@ -247,6 +257,7 @@ function GatewayWorkspace() {
     updater: (curr: GatewayService) => GatewayService,
     auditSummary?: string
   ) => {
+    if (!isAdmin || !firebaseUser) return;
     let updatedTarget: GatewayService | undefined;
     setServices((prev) =>
       prev.map((s) => {
@@ -256,6 +267,21 @@ function GatewayWorkspace() {
         return next;
       })
     );
+    if (updatedTarget) {
+      void updateServicePolicyInFirestore(apiId, {
+        name: updatedTarget.name,
+        version: updatedTarget.version,
+        description: updatedTarget.description,
+        status: updatedTarget.status,
+        loadBalancerAlgo: updatedTarget.loadBalancerAlgo,
+        rateLimitRpm: updatedTarget.rateLimitRpm,
+        rateLimitBurst: updatedTarget.rateLimitBurst,
+        converterMode: updatedTarget.converterMode,
+        meshMtlsEnabled: updatedTarget.meshMtlsEnabled,
+        oauthRequired: updatedTarget.oauthRequired,
+        pqcCipherSuite: updatedTarget.pqcCipherSuite,
+      }).catch((err) => console.warn('Service update sync warning:', err));
+    }
     if (auditSummary) {
       const refApi = updatedTarget || services.find((s) => s.id === apiId);
       appendAudit('API_CONFIG_UPDATED', 'PROXY', auditSummary, refApi);
@@ -264,6 +290,7 @@ function GatewayWorkspace() {
   };
 
   const handleDeployApi = (apiId: string) => {
+    if (!isAdmin || !firebaseUser) return;
     const target = services.find((s) => s.id === apiId);
     if (!target) return;
     appendAudit(
@@ -276,6 +303,7 @@ function GatewayWorkspace() {
   };
 
   const handleRollbackRevision = (apiId: string, revisionLabel: string) => {
+    if (!isAdmin || !firebaseUser) return;
     const target = services.find((s) => s.id === apiId);
     if (!target) return;
     appendAudit(
@@ -288,31 +316,33 @@ function GatewayWorkspace() {
   };
 
   const handleAddTenant = (draft: Omit<Tenant, 'id' | 'ownerUid' | 'createdAtIso'>) => {
+    if (!isAdmin || !firebaseUser) return;
     const created: Tenant = {
       ...draft,
       id: `ten_${draft.slug.replace(/-/g, '_')}_${Date.now().toString(36).slice(-4)}`,
-      ownerUid: firebaseUser?.uid || 'demo_admin',
+      ownerUid: firebaseUser.uid,
       createdAtIso: new Date().toISOString(),
     };
     setTenants((prev) => [created, ...prev]);
     setActiveTenantId(created.id);
-    if (canWriteCloud && firebaseUser) {
-      void saveTenantToFirestore(created, firebaseUser);
-    }
+    void saveTenantToFirestore(created, firebaseUser).catch((err) =>
+      console.warn('Tenant persistence warning:', err)
+    );
     appendAudit('TENANT_CREATED', 'PORTAL', `Provisioned tenant "${created.name}" (/t/${created.slug}).`);
     flashNotice(`Tenant "${created.name}" provisioned with prefix /t/${created.slug}.`);
   };
 
   const handleRegisterService = (service: GatewayService) => {
+    if (!isAdmin || !firebaseUser) return;
     const withOwner: GatewayService = {
       ...service,
-      ownerUid: firebaseUser?.uid || 'demo_admin',
+      ownerUid: firebaseUser.uid,
     };
     setServices((prev) => [withOwner, ...prev]);
     setSelectedApiId(withOwner.id);
-    if (canWriteCloud && firebaseUser) {
-      void saveServiceToFirestore(withOwner, firebaseUser);
-    }
+    void saveServiceToFirestore(withOwner, firebaseUser).catch((err) =>
+      console.warn('Service persistence warning:', err)
+    );
     appendAudit(
       'OPENAPI_IMPORTED',
       'DEPLOYMENT',
@@ -323,13 +353,14 @@ function GatewayWorkspace() {
   };
 
   const handleToggleServiceStatus = (serviceId: string) => {
+    if (!isAdmin || !firebaseUser) return;
     setServices((prev) =>
       prev.map((s) => {
         if (s.id !== serviceId) return s;
         const nextStatus = s.status === 'active' ? 'paused' : 'active';
-        if (canWriteCloud) {
-          void updateServicePolicyInFirestore(serviceId, { status: nextStatus });
-        }
+        void updateServicePolicyInFirestore(serviceId, { status: nextStatus }).catch((err) =>
+          console.warn('Status sync warning:', err)
+        );
         appendAudit(
           nextStatus === 'active' ? 'API_STARTED' : 'API_STOPPED',
           'DEPLOYMENT',
@@ -342,17 +373,18 @@ function GatewayWorkspace() {
   };
 
   const handleDeleteService = (serviceId: string) => {
+    if (!isAdmin || !firebaseUser) return;
     const target = services.find((s) => s.id === serviceId);
     setServices((prev) => {
       const remaining = prev.filter((s) => s.id !== serviceId);
-      if (selectedApiId === serviceId && remaining[0]) {
-        setSelectedApiId(remaining[0].id);
+      if (selectedApiId === serviceId) {
+        setSelectedApiId(remaining[0]?.id || '');
       }
       return remaining;
     });
-    if (canWriteCloud) {
-      void deleteServiceInFirestore(serviceId);
-    }
+    void deleteServiceInFirestore(serviceId).catch((err) =>
+      console.warn('Service delete sync warning:', err)
+    );
     if (target) {
       appendAudit('API_DELETED', 'DEPLOYMENT', `Removed "${target.name}" from Pingora routing table.`, target);
     }
@@ -368,15 +400,17 @@ function GatewayWorkspace() {
       >
     >
   ) => {
+    if (!isAdmin || !firebaseUser) return;
     setServices((prev) =>
       prev.map((s) => (s.id === serviceId ? { ...s, ...patch } : s))
     );
-    if (canWriteCloud) {
-      void updateServicePolicyInFirestore(serviceId, patch);
-    }
+    void updateServicePolicyInFirestore(serviceId, patch).catch((err) =>
+      console.warn('Policy sync warning:', err)
+    );
   };
 
   const handleToggleNodeHealth = (serviceId: string, nodeId: string) => {
+    if (!isAdmin || !firebaseUser) return;
     setServices((prev) =>
       prev.map((s) => {
         if (s.id !== serviceId) return s;
@@ -391,8 +425,12 @@ function GatewayWorkspace() {
   };
 
   const handleUpdateTenantPqc = (tenantId: string, pqcProfile: PqcProfile) => {
+    if (!isAdmin || !firebaseUser) return;
     setTenants((prev) =>
       prev.map((t) => (t.id === tenantId ? { ...t, pqcProfile } : t))
+    );
+    void updateTenantPqcInFirestore(tenantId, pqcProfile).catch((err) =>
+      console.warn('Tenant PQC sync warning:', err)
     );
     const cipherLabel =
       pqcProfile === 'strict_mlkem1024'
@@ -413,47 +451,57 @@ function GatewayWorkspace() {
     serviceId: string,
     patch: Partial<Pick<GatewayService, 'meshMtlsEnabled' | 'oauthRequired' | 'canaryWeightPercent'>>
   ) => {
+    if (!isAdmin || !firebaseUser) return;
     setServices((prev) =>
       prev.map((s) => (s.id === serviceId ? { ...s, ...patch } : s))
     );
-    if (canWriteCloud) {
-      const firestorePatch: Partial<Pick<GatewayService, 'meshMtlsEnabled' | 'oauthRequired'>> = {};
-      if (patch.meshMtlsEnabled !== undefined) firestorePatch.meshMtlsEnabled = patch.meshMtlsEnabled;
-      if (patch.oauthRequired !== undefined) firestorePatch.oauthRequired = patch.oauthRequired;
-      if (Object.keys(firestorePatch).length > 0) {
-        void updateServicePolicyInFirestore(serviceId, firestorePatch);
-      }
+    const firestorePatch: Partial<Pick<GatewayService, 'meshMtlsEnabled' | 'oauthRequired'>> = {};
+    if (patch.meshMtlsEnabled !== undefined) firestorePatch.meshMtlsEnabled = patch.meshMtlsEnabled;
+    if (patch.oauthRequired !== undefined) firestorePatch.oauthRequired = patch.oauthRequired;
+    if (Object.keys(firestorePatch).length > 0) {
+      void updateServicePolicyInFirestore(serviceId, firestorePatch).catch((err) =>
+        console.warn('Mesh update sync warning:', err)
+      );
     }
   };
 
   const handleCreateOAuthClient = (client: OAuthClientRecord) => {
+    if (!isAdmin || !firebaseUser) return;
     const withOwner: OAuthClientRecord = {
       ...client,
-      ownerUid: firebaseUser?.uid || 'demo_admin',
+      ownerUid: firebaseUser.uid,
     };
     setOauthClients((prev) => [withOwner, ...prev]);
-    if (canWriteCloud && firebaseUser) {
-      void saveOAuthClientToFirestore(withOwner, firebaseUser);
-    }
+    void saveOAuthClientToFirestore(withOwner, firebaseUser).catch((err) =>
+      console.warn('OAuth client persistence warning:', err)
+    );
     appendAudit('OAUTH2_CLIENT_CREATED', 'SECURITY', `Issued OAuth2 application "${client.name}".`);
     flashNotice(`Issued OAuth2 client "${client.name}".`);
   };
 
   const handleRevokeOAuthClient = (clientId: string) => {
+    if (!isAdmin || !firebaseUser) return;
     setOauthClients((prev) =>
       prev.map((c) => (c.id === clientId ? { ...c, status: 'revoked' } : c))
+    );
+    void revokeOAuthClientInFirestore(clientId).catch((err) =>
+      console.warn('OAuth revoke sync warning:', err)
     );
     appendAudit('OAUTH2_CLIENT_REVOKED', 'SECURITY', `Revoked OAuth2 client ${clientId}.`);
     flashNotice('OAuth2 client revoked.');
   };
 
   const handleSendMessage = (draft: Omit<BroadcastMessage, 'id' | 'sentAt'>) => {
+    if (!isAdmin || !firebaseUser) return;
     const created: BroadcastMessage = {
       ...draft,
       id: `msg_${Date.now().toString(36)}`,
-      sentAt: 'Just now',
+      sentAt: new Date().toLocaleTimeString(),
     };
     setBroadcastMessages((prev) => [created, ...prev]);
+    void saveBroadcastMessageToFirestore(created).catch((err) =>
+      console.warn('Broadcast message persistence warning:', err)
+    );
     appendAudit('BROADCAST_SENT', 'PORTAL', `Broadcast "${created.title}" to ${created.audience}.`);
     flashNotice(`Broadcast sent via ${created.channel}.`);
   };
@@ -461,6 +509,26 @@ function GatewayWorkspace() {
   const handleRecordLog = (entry: GatewayLogEntry) => {
     setGatewayLogs((prev) => [entry, ...prev].slice(0, 120));
   };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen w-full bg-[#16172B] text-slate-200 flex flex-col items-center justify-center p-6">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-lg bg-indigo-600 flex items-center justify-center">
+            <Shield className="w-5 h-5 text-white" />
+          </div>
+          <div>
+            <p className="text-sm font-semibold text-white">AegisGate Control Plane</p>
+            <p className="text-xs text-slate-400">Verifying production authentication session...</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!firebaseUser) {
+    return <AuthGatePage onAuthComplete={flashNotice} />;
+  }
 
   const showApiSubRail = primarySection === 'apis' && !apiCatalogMode && Boolean(activeApi);
 
@@ -639,7 +707,7 @@ function GatewayWorkspace() {
             className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md border border-white/15 bg-white/5 hover:bg-white/10 text-[11px] font-medium text-indigo-200 transition-colors"
           >
             <FileJson className="w-3.5 h-3.5 shrink-0" />
-            <span>All APIs &amp; Import OpenAPI</span>
+            <span>{isAdmin ? 'All APIs & Import OpenAPI' : 'All APIs Catalog'}</span>
           </button>
         </div>
 
@@ -793,47 +861,60 @@ function GatewayWorkspace() {
             <Bell className="w-4 h-4" />
           </button>
 
-          {authReady && firebaseUser ? (
-            <div className="flex items-center gap-1.5 pl-1">
-              <button
-                type="button"
-                onClick={() => setPrimarySection('settings')}
-                title={firebaseUser.email || 'Signed in user'}
-                className="flex items-center gap-2 px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/15 text-xs font-medium text-white transition-colors"
-              >
-                <span className="w-6 h-6 rounded-full bg-indigo-500 flex items-center justify-center text-[11px] font-semibold">
-                  {(firebaseUser.displayName || firebaseUser.email || 'U').slice(0, 1).toUpperCase()}
-                </span>
-                <span className="hidden md:inline max-w-[120px] truncate">
-                  {firebaseUser.displayName || firebaseUser.email}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  void logoutUser();
-                  flashNotice('Signed out of Firebase session.');
-                }}
-                aria-label="Sign out"
-                title="Sign out"
-                className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
-              >
-                <LogOut className="w-4 h-4" />
-              </button>
-            </div>
-          ) : (
+          <div className="flex items-center gap-1.5 pl-1">
             <button
               type="button"
-              onClick={() => setAuthModalOpen(true)}
-              aria-label="Sign in with Google SSO or Email"
-              className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-xs font-medium text-white transition-colors whitespace-nowrap"
+              onClick={() => setPrimarySection('settings')}
+              title={`${session?.email || firebaseUser.email || 'Authenticated User'} (${isAdmin ? 'Administrator' : 'Read-Only'})`}
+              className="flex items-center gap-2 px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/15 text-xs font-medium text-white transition-colors"
             >
-              <UserIcon className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Sign In</span>
+              <span
+                className={`w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-semibold ${
+                  isAdmin ? 'bg-indigo-500' : 'bg-amber-600'
+                }`}
+              >
+                {(session?.displayName || firebaseUser.email || 'U').slice(0, 1).toUpperCase()}
+              </span>
+              <span className="hidden md:inline max-w-[130px] truncate">
+                {session?.displayName || firebaseUser.email}
+              </span>
+              <span
+                className={`hidden sm:inline text-[10px] font-mono uppercase px-1.5 py-0.5 rounded ${
+                  isAdmin
+                    ? 'bg-indigo-500/30 text-indigo-200'
+                    : 'bg-amber-500/25 text-amber-200'
+                }`}
+              >
+                {isAdmin ? 'Admin' : 'Read-Only'}
+              </span>
             </button>
-          )}
+            <button
+              type="button"
+              onClick={() => {
+                void logoutUser();
+              }}
+              aria-label="Sign out"
+              title="Sign out"
+              className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       </header>
+
+      {/* Strict Read-Only Session Notice Bar for Google SSO Viewers */}
+      {!isAdmin && (
+        <div
+          data-testid="readonly-session-banner"
+          className="bg-amber-50 dark:bg-amber-950/50 border-b border-amber-200 dark:border-amber-900/70 px-4 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-center justify-center gap-2 text-center"
+        >
+          <Eye className="w-3.5 h-3.5 shrink-0 text-amber-700 dark:text-amber-400" />
+          <span>
+            <strong>Read-Only Session (Google SSO)</strong> — View-only access enforced. Creating, editing, revoking, and deploying are restricted to Platform Administrators.
+          </span>
+        </div>
+      )}
 
       {/* Main Body below Top Bar */}
       <div className="flex-1 flex min-h-0">
@@ -909,13 +990,15 @@ function GatewayWorkspace() {
                   <option value="audit_events">Audit · Events</option>
                   <option value="notifications">Notifications</option>
                 </select>
-                <button
-                  type="button"
-                  onClick={() => setApiCatalogMode(true)}
-                  className="px-2.5 py-1 text-xs font-medium rounded-md border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 whitespace-nowrap"
-                >
-                  Import OpenAPI
-                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setApiCatalogMode(true)}
+                    className="px-2.5 py-1 text-xs font-medium rounded-md border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 whitespace-nowrap"
+                  >
+                    Import OpenAPI
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -948,218 +1031,230 @@ function GatewayWorkspace() {
                 exit={{ opacity: 0, y: -3 }}
                 transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
               >
-                {primarySection === 'dashboard' && (
-                  <OverviewSection
-                    role={role}
-                    tenants={tenants}
-                    activeTenantId={activeTenantId}
-                    services={services}
-                    onSelectTenant={setActiveTenantId}
-                    onAddTenant={handleAddTenant}
-                    onNavigate={setPrimarySection}
-                  />
-                )}
-
-                {primarySection === 'apis' && (apiCatalogMode || !activeApi) && (
-                  <div className="space-y-4">
-                    {activeApi && (
-                      <div className="flex items-center justify-between gap-3">
-                        <div>
-                          <h1 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-                            APIs &amp; OpenAPI Auto-Mapper
-                          </h1>
-                          <p className="text-xs text-slate-500 dark:text-slate-400">
-                            Upload <code className="font-mono">openapi.json</code> to auto-register routes, or click Configure on any API to open its Gravitee console.
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setApiCatalogMode(false)}
-                          className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
-                        >
-                          Back to {activeApi.name}
-                        </button>
-                      </div>
-                    )}
-                    <ServicesOpenApiSection
-                      role={role}
-                      environment={environment}
-                      tenants={tenants}
-                      activeTenantId={activeTenantId}
-                      services={services}
-                      onRegisterService={handleRegisterService}
-                      onRegisterAndOpenCanvas={(svc) => {
-                        handleRegisterService(svc);
-                        setSelectedApiId(svc.id);
-                        setRecentlyImportedApiId(svc.id);
-                        setApiCatalogMode(false);
-                        setApiSubSection('design');
-                      }}
-                      onToggleServiceStatus={handleToggleServiceStatus}
-                      onDeleteService={handleDeleteService}
-                      onSelectApiForConfig={(serviceId) => {
-                        setSelectedApiId(serviceId);
-                        setApiCatalogMode(false);
-                        setApiSubSection('design');
-                      }}
-                      onOpenDocsForService={(tenantId, serviceId) => {
-                        setActiveTenantId(tenantId);
-                        setDocsFocusServiceId(serviceId);
-                        setPrimarySection('developer_portal');
-                      }}
-                    />
+                {workspaceLoading ? (
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-12 text-center space-y-2">
+                    <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                      Loading workspace from Firestore...
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Syncing tenants, gateway services, OAuth2 clients, and audit records.
+                    </p>
                   </div>
-                )}
-
-                {primarySection === 'apis' && !apiCatalogMode && activeApi && (
+                ) : (
                   <>
-                    {apiSubSection === 'proxy_general' && (
-                      <ApiProxyGeneralSection
-                        api={activeApi}
-                        actorEmail={firebaseUser?.email || 'admin@aegisgate.io'}
-                        onUpdateApi={handleUpdateApi}
-                        onDeployApi={handleDeployApi}
+                    {primarySection === 'dashboard' && (
+                      <OverviewSection
+                        role={role}
+                        tenants={tenants}
+                        activeTenantId={activeTenantId}
+                        services={services}
+                        onSelectTenant={setActiveTenantId}
+                        onAddTenant={handleAddTenant}
+                        onNavigate={setPrimarySection}
                       />
                     )}
 
-                    {apiSubSection === 'proxy_backend' && (
-                      <div className="space-y-8">
-                        <TrafficControlSection
+                    {primarySection === 'apis' && (apiCatalogMode || !activeApi) && (
+                      <div className="space-y-4">
+                        {activeApi && (
+                          <div className="flex items-center justify-between gap-3">
+                            <div>
+                              <h1 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+                                {isAdmin ? 'APIs & OpenAPI Auto-Mapper' : 'Published API Catalog'}
+                              </h1>
+                              <p className="text-xs text-slate-500 dark:text-slate-400">
+                                {isAdmin
+                                  ? 'Upload openapi.json to auto-register routes, or click Configure on any API to open its console.'
+                                  : 'Inspect registered gateway services and their mapped endpoints.'}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setApiCatalogMode(false)}
+                              className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                            >
+                              Back to {activeApi.name}
+                            </button>
+                          </div>
+                        )}
+                        <ServicesOpenApiSection
                           role={role}
-                          activeTenantId={activeApi.tenantId}
-                          services={[activeApi]}
-                          onUpdateServicePolicy={handleUpdateServicePolicy}
-                          onToggleNodeHealth={handleToggleNodeHealth}
-                        />
-                        <MeshSecuritySection
-                          role={role}
+                          environment={environment}
                           tenants={tenants}
-                          activeTenantId={activeApi.tenantId}
-                          services={[activeApi]}
-                          oauthClients={oauthClients}
-                          onUpdateTenantPqc={handleUpdateTenantPqc}
-                          onUpdateServiceMesh={handleUpdateServiceMesh}
-                          onCreateOAuthClient={handleCreateOAuthClient}
-                          onRevokeOAuthClient={handleRevokeOAuthClient}
+                          activeTenantId={activeTenantId}
+                          services={services}
+                          onRegisterService={handleRegisterService}
+                          onRegisterAndOpenCanvas={(svc) => {
+                            handleRegisterService(svc);
+                            setSelectedApiId(svc.id);
+                            setRecentlyImportedApiId(svc.id);
+                            setApiCatalogMode(false);
+                            setApiSubSection('design');
+                          }}
+                          onToggleServiceStatus={handleToggleServiceStatus}
+                          onDeleteService={handleDeleteService}
+                          onSelectApiForConfig={(serviceId) => {
+                            setSelectedApiId(serviceId);
+                            setApiCatalogMode(false);
+                            setApiSubSection('design');
+                          }}
+                          onOpenDocsForService={(tenantId, serviceId) => {
+                            setActiveTenantId(tenantId);
+                            setDocsFocusServiceId(serviceId);
+                            setPrimarySection('developer_portal');
+                          }}
                         />
                       </div>
                     )}
 
-                    {apiSubSection === 'design' && (
-                      <PolicyStudioSection
-                        api={activeApi}
-                        tenant={tenants.find((t) => t.id === activeApi.tenantId) || tenants[0]}
-                        allTenantServices={services.filter((s) => s.tenantId === activeApi.tenantId)}
-                        autoShowFlowDiagram={recentlyImportedApiId === activeApi.id}
-                        onDismissAutoFlowDiagram={() => setRecentlyImportedApiId(null)}
-                        onUpdateApi={handleUpdateApi}
-                        onDeployApi={handleDeployApi}
-                        onOpenAutoCanvasBuilder={() => setApiCatalogMode(true)}
+                    {primarySection === 'apis' && !apiCatalogMode && activeApi && (
+                      <>
+                        {apiSubSection === 'proxy_general' && (
+                          <ApiProxyGeneralSection
+                            api={activeApi}
+                            actorEmail={currentActor}
+                            readOnly={!isAdmin}
+                            onUpdateApi={handleUpdateApi}
+                            onDeployApi={handleDeployApi}
+                          />
+                        )}
+
+                        {apiSubSection === 'proxy_backend' && (
+                          <div className="space-y-8">
+                            <TrafficControlSection
+                              role={role}
+                              activeTenantId={activeApi.tenantId}
+                              services={[activeApi]}
+                              onUpdateServicePolicy={handleUpdateServicePolicy}
+                              onToggleNodeHealth={handleToggleNodeHealth}
+                            />
+                            <MeshSecuritySection
+                              role={role}
+                              tenants={tenants}
+                              activeTenantId={activeApi.tenantId}
+                              services={[activeApi]}
+                              oauthClients={oauthClients}
+                              onUpdateTenantPqc={handleUpdateTenantPqc}
+                              onUpdateServiceMesh={handleUpdateServiceMesh}
+                              onCreateOAuthClient={handleCreateOAuthClient}
+                              onRevokeOAuthClient={handleRevokeOAuthClient}
+                            />
+                          </div>
+                        )}
+
+                        {apiSubSection === 'design' && (
+                          <PolicyStudioSection
+                            api={activeApi}
+                            tenant={tenants.find((t) => t.id === activeApi.tenantId) || tenants[0]}
+                            allTenantServices={services.filter((s) => s.tenantId === activeApi.tenantId)}
+                            readOnly={!isAdmin}
+                            autoShowFlowDiagram={recentlyImportedApiId === activeApi.id}
+                            onDismissAutoFlowDiagram={() => setRecentlyImportedApiId(null)}
+                            onUpdateApi={handleUpdateApi}
+                            onDeployApi={handleDeployApi}
+                            onOpenAutoCanvasBuilder={isAdmin ? () => setApiCatalogMode(true) : undefined}
+                          />
+                        )}
+
+                        {(apiSubSection === 'portal_general' ||
+                          apiSubSection === 'portal_plans' ||
+                          apiSubSection === 'portal_access') && (
+                          <ApiDesignPlansSection
+                            mode={apiSubSection}
+                            api={activeApi}
+                            readOnly={!isAdmin}
+                            onUpdateApi={handleUpdateApi}
+                            onOpenTrafficTools={() => setApiSubSection('proxy_backend')}
+                          />
+                        )}
+
+                        {apiSubSection === 'portal_docs' && (
+                          <InteractiveDocsPortal
+                            role={role}
+                            tenants={tenants}
+                            activeTenantId={activeApi.tenantId}
+                            services={services}
+                            initialServiceId={activeApi.id}
+                            onSelectTenant={setActiveTenantId}
+                            onRecordLog={handleRecordLog}
+                          />
+                        )}
+
+                        {(apiSubSection === 'analytics_overview' ||
+                          apiSubSection === 'analytics_logs' ||
+                          apiSubSection === 'analytics_paths' ||
+                          apiSubSection === 'analytics_alerts' ||
+                          apiSubSection === 'audit_log' ||
+                          apiSubSection === 'audit_history' ||
+                          apiSubSection === 'audit_events' ||
+                          apiSubSection === 'notifications') && (
+                          <ApiAnalyticsAuditSection
+                            mode={apiSubSection}
+                            api={activeApi}
+                            logs={gatewayLogs}
+                            auditEvents={auditEvents}
+                            readOnly={!isAdmin}
+                            onUpdateApi={handleUpdateApi}
+                            onRollbackRevision={handleRollbackRevision}
+                          />
+                        )}
+                      </>
+                    )}
+
+                    {primarySection === 'applications' && (
+                      <MeshSecuritySection
+                        role={role}
+                        tenants={tenants}
+                        activeTenantId={activeTenantId}
+                        services={services}
+                        oauthClients={oauthClients}
+                        onUpdateTenantPqc={handleUpdateTenantPqc}
+                        onUpdateServiceMesh={handleUpdateServiceMesh}
+                        onCreateOAuthClient={handleCreateOAuthClient}
+                        onRevokeOAuthClient={handleRevokeOAuthClient}
                       />
                     )}
 
-                    {(apiSubSection === 'portal_general' ||
-                      apiSubSection === 'portal_plans' ||
-                      apiSubSection === 'portal_access') && (
-                      <ApiDesignPlansSection
-                        mode={apiSubSection}
-                        api={activeApi}
-                        onUpdateApi={handleUpdateApi}
-                        onOpenTrafficTools={() => setApiSubSection('proxy_backend')}
+                    {primarySection === 'gateways' && (
+                      <RustBlueprintSection tenants={tenants} services={services} />
+                    )}
+
+                    {(primarySection === 'audit' ||
+                      primarySection === 'messages' ||
+                      primarySection === 'settings') && (
+                      <GlobalConsoleViews
+                        mode={primarySection}
+                        environment={environment}
+                        role={role}
+                        tenants={tenants}
+                        activeTenantId={activeTenantId}
+                        auditEvents={auditEvents}
+                        messages={broadcastMessages}
+                        onSendMessage={handleSendMessage}
+                        onUpdateTenantPqc={handleUpdateTenantPqc}
+                        onSelectTenant={setActiveTenantId}
+                        onAddTenant={handleAddTenant}
                       />
                     )}
 
-                    {apiSubSection === 'portal_docs' && (
+                    {primarySection === 'developer_portal' && (
                       <InteractiveDocsPortal
                         role={role}
                         tenants={tenants}
-                        activeTenantId={activeApi.tenantId}
+                        activeTenantId={activeTenantId}
                         services={services}
-                        initialServiceId={activeApi.id}
+                        initialServiceId={docsFocusServiceId}
                         onSelectTenant={setActiveTenantId}
                         onRecordLog={handleRecordLog}
                       />
                     )}
-
-                    {(apiSubSection === 'analytics_overview' ||
-                      apiSubSection === 'analytics_logs' ||
-                      apiSubSection === 'analytics_paths' ||
-                      apiSubSection === 'analytics_alerts' ||
-                      apiSubSection === 'audit_log' ||
-                      apiSubSection === 'audit_history' ||
-                      apiSubSection === 'audit_events' ||
-                      apiSubSection === 'notifications') && (
-                      <ApiAnalyticsAuditSection
-                        mode={apiSubSection}
-                        api={activeApi}
-                        logs={gatewayLogs}
-                        auditEvents={auditEvents}
-                        onUpdateApi={handleUpdateApi}
-                        onRollbackRevision={handleRollbackRevision}
-                      />
-                    )}
                   </>
-                )}
-
-                {primarySection === 'applications' && (
-                  <MeshSecuritySection
-                    role={role}
-                    tenants={tenants}
-                    activeTenantId={activeTenantId}
-                    services={services}
-                    oauthClients={oauthClients}
-                    onUpdateTenantPqc={handleUpdateTenantPqc}
-                    onUpdateServiceMesh={handleUpdateServiceMesh}
-                    onCreateOAuthClient={handleCreateOAuthClient}
-                    onRevokeOAuthClient={handleRevokeOAuthClient}
-                  />
-                )}
-
-                {primarySection === 'gateways' && (
-                  <RustBlueprintSection tenants={tenants} services={services} />
-                )}
-
-                {(primarySection === 'audit' ||
-                  primarySection === 'messages' ||
-                  primarySection === 'settings') && (
-                  <GlobalConsoleViews
-                    mode={primarySection}
-                    environment={environment}
-                    role={role}
-                    tenants={tenants}
-                    activeTenantId={activeTenantId}
-                    auditEvents={auditEvents}
-                    messages={broadcastMessages}
-                    onSendMessage={handleSendMessage}
-                    onUpdateTenantPqc={handleUpdateTenantPqc}
-                    onSelectRole={setRole}
-                    onSelectTenant={setActiveTenantId}
-                    onAddTenant={handleAddTenant}
-                  />
-                )}
-
-                {primarySection === 'developer_portal' && (
-                  <InteractiveDocsPortal
-                    role={role}
-                    tenants={tenants}
-                    activeTenantId={activeTenantId}
-                    services={services}
-                    initialServiceId={docsFocusServiceId}
-                    onSelectTenant={setActiveTenantId}
-                    onRecordLog={handleRecordLog}
-                  />
                 )}
               </motion.div>
             </AnimatePresence>
           </div>
         </main>
       </div>
-
-      <AuthModal
-        open={authModalOpen}
-        onClose={() => setAuthModalOpen(false)}
-        onSuccessMessage={flashNotice}
-      />
     </div>
   );
 }

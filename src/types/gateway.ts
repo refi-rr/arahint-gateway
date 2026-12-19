@@ -1,4 +1,6 @@
-export type UserRole = 'admin' | 'tenant';
+export type UserRole = 'admin' | 'readonly';
+
+export type AuthProviderType = 'password' | 'google';
 
 export type EnvironmentId = 'prod' | 'staging' | 'dev';
 

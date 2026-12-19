@@ -1,14 +1,24 @@
 {
   "entities": {
+    "BootstrapState": {
+      "title": "BootstrapState",
+      "description": "One-time lock indicating whether the initial platform administrator has been initialized (no PII).",
+      "type": "object",
+      "properties": {
+        "initialized": { "type": "boolean" },
+        "initializedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["initialized", "initializedAt"]
+    },
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Authenticated platform user profile with strict PII isolation and tenant binding.",
+      "description": "Authenticated platform user profile with strict PII isolation and role binding (admin or readonly).",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "email": { "type": "string", "format": "email", "maxLength": 200 },
         "displayName": { "type": "string", "maxLength": 100 },
-        "role": { "type": "string", "enum": ["tenant", "admin"] },
+        "role": { "type": "string", "enum": ["readonly", "admin"] },
         "tenantId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -17,7 +27,7 @@
     },
     "AdminRecord": {
       "title": "AdminRecord",
-      "description": "Trusted RBAC registry mapping verified admin user UIDs.",
+      "description": "Trusted RBAC registry mapping password-authenticated platform admin UIDs.",
       "type": "object",
       "properties": {
         "email": { "type": "string", "format": "email", "maxLength": 200 },
@@ -131,28 +141,73 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AuditEvent": {
+      "title": "AuditEvent",
+      "description": "Immutable control plane audit record emitted on admin mutations.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "apiId": { "type": "string", "maxLength": 64 },
+        "apiName": { "type": "string", "maxLength": 120 },
+        "actor": { "type": "string", "maxLength": 200 },
+        "event": { "type": "string", "maxLength": 80 },
+        "category": { "type": "string", "enum": ["PROXY", "PLAN", "SECURITY", "DEPLOYMENT", "PORTAL"] },
+        "environment": { "type": "string", "enum": ["prod", "staging", "dev"] },
+        "timestamp": { "type": "string", "maxLength": 40 },
+        "detail": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "apiId", "apiName", "actor", "event", "category", "environment", "timestamp", "detail", "createdAt"]
+    },
+    "BroadcastMessage": {
+      "title": "BroadcastMessage",
+      "description": "Admin-dispatched developer portal notification message.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "channel": { "type": "string", "enum": ["PORTAL_NOTIFICATION", "WEBHOOK", "EMAIL"] },
+        "audience": { "type": "string", "maxLength": 120 },
+        "body": { "type": "string", "maxLength": 2000 },
+        "sentAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "channel", "audience", "body", "sentAt", "createdAt"]
     }
   },
   "firestore": {
+    "/system/bootstrap": {
+      "schema": { "$ref": "#/entities/BootstrapState" },
+      "description": "One-time bootstrap state document with zero PII."
+    },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Private user profiles isolated to the owner and verified admins."
+      "description": "Private user profiles isolated to the owner and admins."
     },
     "/admins/{userId}": {
       "schema": { "$ref": "#/entities/AdminRecord" },
-      "description": "Verified platform admin registry."
+      "description": "Password-authenticated platform admin registry."
     },
     "/tenants/{tenantId}": {
       "schema": { "$ref": "#/entities/Tenant" },
-      "description": "Tenant organizations managed by platform admins or their tenant owner."
+      "description": "Tenant organizations writable only by admins, readable by admins and read-only Google SSO viewers."
     },
     "/services/{serviceId}": {
       "schema": { "$ref": "#/entities/GatewayService" },
-      "description": "OpenAPI auto-mapped backend services and gateway policies scoped to tenant owner or admin."
+      "description": "Backend API services writable only by admins, readable by admins and read-only Google SSO viewers."
     },
     "/oauthClients/{clientId}": {
       "schema": { "$ref": "#/entities/OAuthClient" },
-      "description": "Tenant OAuth2 client registrations without plaintext secrets."
+      "description": "OAuth2 client metadata (no plaintext secrets) writable only by admins, readable by admins and read-only Google SSO viewers."
+    },
+    "/auditEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/AuditEvent" },
+      "description": "Immutable admin audit log records readable by admins and read-only Google SSO viewers."
+    },
+    "/broadcastMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/BroadcastMessage" },
+      "description": "Portal broadcast messages writable only by admins, readable by admins and read-only Google SSO viewers."
     }
   }
 }

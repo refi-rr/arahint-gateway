@@ -30,9 +30,9 @@ interface TrafficControlSectionProps {
 
 const DEFAULT_JSON_SAMPLE = JSON.stringify(
   {
-    transactionId: 'trx_99201',
-    merchant: 'Nusantara Retail',
-    amount: 245000,
+    transactionId: 'trx_00001',
+    merchant: 'Example Merchant',
+    amount: 100000,
     currency: 'IDR',
   },
   null,
@@ -40,23 +40,20 @@ const DEFAULT_JSON_SAMPLE = JSON.stringify(
 );
 
 const DEFAULT_XML_SAMPLE = `<?xml version="1.0" encoding="UTF-8"?>
-<CustomsManifest>
-  <manifestCode>CEISA-9012</manifestCode>
-  <containerCount>4</containerCount>
+<Payload>
+  <reference>REF-0001</reference>
+  <count>1</count>
   <verified>true</verified>
-</CustomsManifest>`;
+</Payload>`;
 
 export const TrafficControlSection: React.FC<TrafficControlSectionProps> = ({
   role,
-  activeTenantId,
   services,
   onUpdateServicePolicy,
   onToggleNodeHealth,
 }) => {
-  const visibleServices = useMemo(
-    () => (role === 'admin' ? services : services.filter((s) => s.tenantId === activeTenantId)),
-    [role, services, activeTenantId]
-  );
+  const isAdmin = role === 'admin';
+  const visibleServices = services;
 
   const [selectedServiceId, setSelectedServiceId] = useState<string>(
     visibleServices[0]?.id || ''
@@ -197,6 +194,7 @@ export const TrafficControlSection: React.FC<TrafficControlSectionProps> = ({
                 <input
                   id="rl-rpm-input"
                   type="number"
+                  disabled={!isAdmin}
                   min={1}
                   max={100000}
                   value={selectedService.rateLimitRpm}
@@ -205,7 +203,7 @@ export const TrafficControlSection: React.FC<TrafficControlSectionProps> = ({
                       rateLimitRpm: Math.max(1, Number(e.target.value) || 1),
                     })
                   }
-                  className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
               <div>
@@ -218,6 +216,7 @@ export const TrafficControlSection: React.FC<TrafficControlSectionProps> = ({
                 <input
                   id="rl-burst-input"
                   type="number"
+                  disabled={!isAdmin}
                   min={1}
                   max={50000}
                   value={selectedService.rateLimitBurst}
@@ -226,7 +225,7 @@ export const TrafficControlSection: React.FC<TrafficControlSectionProps> = ({
                       rateLimitBurst: Math.max(1, Number(e.target.value) || 1),
                     })
                   }
-                  className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
             </div>
@@ -315,13 +314,14 @@ export const TrafficControlSection: React.FC<TrafficControlSectionProps> = ({
                 </label>
                 <select
                   id="lb-algo-select"
+                  disabled={!isAdmin}
                   value={selectedService.loadBalancerAlgo}
                   onChange={(e) =>
                     onUpdateServicePolicy(selectedService.id, {
                       loadBalancerAlgo: e.target.value as LoadBalancerAlgo,
                     })
                   }
-                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   <option value="round_robin">Round Robin</option>
                   <option value="least_conn">Least Active Connections</option>
@@ -364,9 +364,10 @@ export const TrafficControlSection: React.FC<TrafficControlSectionProps> = ({
                   </div>
                   <button
                     type="button"
+                    disabled={!isAdmin}
                     onClick={() => onToggleNodeHealth(selectedService.id, node.id)}
                     aria-label={`Toggle health for upstream node ${node.host}`}
-                    className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed ${
                       node.healthy
                         ? 'border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30'
                         : 'border-red-300 dark:border-red-800 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30'
@@ -453,15 +454,17 @@ export const TrafficControlSection: React.FC<TrafficControlSectionProps> = ({
               >
                 Inbound Payload
               </label>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateServicePolicy(selectedService.id, { converterMode: playgroundMode })
-                }
-                className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline"
-              >
-                Apply mode to {selectedService.slug}
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateServicePolicy(selectedService.id, { converterMode: playgroundMode })
+                  }
+                  className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline"
+                >
+                  Apply mode to {selectedService.slug}
+                </button>
+              )}
             </div>
             <textarea
               id="converter-input"

@@ -374,13 +374,18 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-6 py-4 flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-            Interactive API Documentation — {tenant?.name || 'Tenant'}
+            Interactive API Documentation — {tenant?.name || 'No Tenant Provisioned'}
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Auto-generated from uploaded <code className="font-mono">openapi.json</code> specifications · Base URL:{' '}
-            <code className="font-mono text-slate-700 dark:text-slate-300 break-all">
-              https://gateway.aegisgate.internal:8443/t/{tenant?.slug}
-            </code>
+            Auto-generated from uploaded <code className="font-mono">openapi.json</code> specifications
+            {tenant ? (
+              <>
+                {' '}· Base URL:{' '}
+                <code className="font-mono text-slate-700 dark:text-slate-300 break-all">
+                  https://gateway.aegisgate.internal:8443/t/{tenant.slug}
+                </code>
+              </>
+            ) : null}
           </p>
         </div>
 
@@ -395,10 +400,10 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
               Export Integration .md
             </button>
           )}
-          {role === 'admin' && (
+          {tenants.length > 0 && (
             <div className="flex items-center gap-2">
               <label htmlFor="portal-tenant-switch" className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                Preview Tenant Portal:
+                Tenant Portal:
               </label>
               <select
                 id="portal-tenant-switch"
@@ -423,10 +428,14 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
       {tenantServices.length === 0 ? (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-12 text-center">
           <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-            No API documentation generated for {tenant?.name} yet
+            {tenant
+              ? `No API documentation published for ${tenant.name} yet`
+              : 'No tenants or APIs published yet'}
           </p>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Upload an <code className="font-mono">openapi.json</code> file in &quot;Services &amp; OpenAPI&quot; to publish interactive docs automatically.
+            {role === 'admin'
+              ? 'Provision a tenant and import an openapi.json specification in APIs to generate interactive documentation automatically.'
+              : 'Interactive API documentation will appear here once an administrator publishes an API.'}
           </p>
         </div>
       ) : (
@@ -565,13 +574,19 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
                             {plan.rateLimitRpm} rpm · {plan.quotaPerDay.toLocaleString()} req/day
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => handleSubscribePlan(plan)}
-                          className="w-full px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors"
-                        >
-                          Subscribe &amp; Issue {plan.securityType === 'KEY_LESS' ? 'Access' : 'Key'}
-                        </button>
+                        {role === 'admin' ? (
+                          <button
+                            type="button"
+                            onClick={() => handleSubscribePlan(plan)}
+                            className="w-full px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors"
+                          >
+                            Subscribe &amp; Issue {plan.securityType === 'KEY_LESS' ? 'Access' : 'Key'}
+                          </button>
+                        ) : (
+                          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                            Read-only preview (key issuance restricted to admins)
+                          </span>
+                        )}
                       </div>
                     ))}
                   </div>
