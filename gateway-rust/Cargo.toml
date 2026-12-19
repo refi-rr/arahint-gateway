@@ -19,12 +19,10 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 ipnet = "2.10"
 jsonwebtoken = "9.3"
 parking_lot = "0.12"
-pingora-core = { version = "0.4", features = ["rustls"] }
-pingora-http = "0.4"
-pingora-limits = "0.4"
-pingora-load-balancing = "0.4"
-pingora-proxy = "0.4"
-quick-xml = { version = "0.37", features = ["serialize"] }
+pingora-core = { version = "0.8", features = ["rustls"] }
+pingora-http = "0.8"
+pingora-limits = "0.8"
+pingora-proxy = "0.8"
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
