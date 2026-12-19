@@ -1,4 +1,4 @@
-# Stage 1: Build Frontend Control Plane & Interactive API Docs Portal
+# Stage 1: Build Frontend SPA (dist/) and Control Plane API Server (dist-server/server.mjs)
 FROM node:22-bookworm-slim AS builder
 WORKDIR /app
 COPY package.json bun.lock* package-lock.json* ./
@@ -6,12 +6,17 @@ RUN if [ -f package-lock.json ]; then npm ci --legacy-peer-deps; else npm instal
 COPY . .
 RUN npm run build
 
-# Stage 2: Serve Frontend Container as non-root user strictly on Port 8130
-FROM nginx/nginx-unprivileged:stable-alpine-slim AS runtime
-USER root
-RUN apk upgrade --no-cache
-COPY --chown=nginx:nginx docker/nginx.fe.conf /etc/nginx/conf.d/default.conf
-COPY --from=builder --chown=nginx:nginx /app/dist /usr/share/nginx/html
+# Stage 2: Run unified Control Plane API + Static SPA as non-root node user on Port 8130
+FROM node:22-bookworm-slim AS runtime
+WORKDIR /app
+ENV NODE_ENV=production
+ENV PORT=8130
+COPY package.json bun.lock* package-lock.json* ./
+RUN if [ -f package-lock.json ]; then npm ci --omit=dev --legacy-peer-deps; else npm install --omit=dev --legacy-peer-deps; fi \
+  && npm cache clean --force
+COPY --from=builder --chown=node:node /app/dist ./dist
+COPY --from=builder --chown=node:node /app/dist-server ./dist-server
+COPY --from=builder --chown=node:node /app/firebase-applet-config.json ./firebase-applet-config.json
 EXPOSE 8130
-USER nginx
-CMD ["nginx", "-g", "daemon off;"]
+USER node
+CMD ["node", "dist-server/server.mjs"]

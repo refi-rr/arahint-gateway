@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Check,
@@ -56,7 +56,9 @@ export const ServicesOpenApiSection: React.FC<ServicesOpenApiSectionProps> = ({
   onSelectApiForConfig,
 }) => {
   const [builderTab, setBuilderTab] = useState<'openapi' | 'manual'>('openapi');
-  const [targetTenantId, setTargetTenantId] = useState(activeTenantId);
+  const [targetTenantId, setTargetTenantId] = useState(
+    activeTenantId && activeTenantId !== 'all' ? activeTenantId : ''
+  );
   const [rawJson, setRawJson] = useState('');
   const [manualJson, setManualJson] = useState(MANUAL_CANVAS_PRESETS[0].json);
   const [rateLimitRpm, setRateLimitRpm] = useState(300);
@@ -68,8 +70,21 @@ export const ServicesOpenApiSection: React.FC<ServicesOpenApiSectionProps> = ({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  useEffect(() => {
+    if (activeTenantId && activeTenantId !== 'all') {
+      setTargetTenantId(activeTenantId);
+    } else if (!tenants.some((t) => t.id === targetTenantId)) {
+      setTargetTenantId(tenants[0]?.id || '');
+    }
+  }, [activeTenantId, tenants, targetTenantId]);
+
   const isAdmin = role === 'admin';
-  const effectiveTenantId = targetTenantId || activeTenantId || tenants[0]?.id || '';
+  const effectiveTenantId =
+    (targetTenantId && targetTenantId !== 'all' && tenants.some((t) => t.id === targetTenantId)
+      ? targetTenantId
+      : activeTenantId && activeTenantId !== 'all' && tenants.some((t) => t.id === activeTenantId)
+        ? activeTenantId
+        : tenants[0]?.id) || '';
   const effectiveTenant = tenants.find((t) => t.id === effectiveTenantId) || tenants[0];
 
   const parsedResult = useMemo(() => {

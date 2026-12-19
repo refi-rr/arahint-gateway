@@ -28,13 +28,20 @@ services:
       - aegisgate-net
       - proxy-net
 
-  # FE: Control Plane Dashboard & Developer Portal
+  # FE: Control Plane Dashboard, API Server & Developer Portal (Single Source of Truth)
   aegisgate-fe:
     image: ${AEGIS_FE_IMAGE:-ghcr.io/<your-org>/aegisgate-fe:latest}
     container_name: aegisgate-fe
     restart: unless-stopped
     depends_on:
       - aegisgate-gateway
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - ${AEGIS_ENV_FILE:-.env}
+    environment:
+      - NODE_ENV=production
+      - PORT=8130
     expose:
       - "8130"
     security_opt:

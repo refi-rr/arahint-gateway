@@ -15,6 +15,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   getFirestore,
   limit,
@@ -95,6 +96,42 @@ export function handleFirestoreError(
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
+
+export function extractUserFacingFirestoreError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  let detail = raw;
+  try {
+    const parsed = JSON.parse(raw) as Partial<FirestoreErrorInfo>;
+    if (parsed && typeof parsed.error === 'string') {
+      detail = parsed.error;
+    }
+  } catch {
+    // raw string
+  }
+  const lower = detail.toLowerCase();
+  if (lower.includes('permission-denied') || lower.includes('insufficient permissions')) {
+    return `${fallback}: Permission denied by Firestore rules. Ensure you are signed in with the Email/Password Admin account (not Google SSO Read-Only).`;
+  }
+  if (lower.includes('quota exceeded')) {
+    return `${fallback}: Firestore daily quota exceeded. Try again after quota resets (midnight Pacific).`;
+  }
+  if (lower.includes('client is offline') || lower.includes('unavailable') || lower.includes('network')) {
+    return `${fallback}: Network or Firestore connection offline. Check your connection and retry.`;
+  }
+  return `${fallback}: ${detail.slice(0, 180)}`;
+}
+
+let connectionCheckStarted = false;
+export function testFirestoreConnection(): void {
+  if (connectionCheckStarted) return;
+  connectionCheckStarted = true;
+  void getDocFromServer(doc(db, 'test', 'connection')).catch((error: unknown) => {
+    if (error instanceof Error && error.message.toLowerCase().includes('the client is offline')) {
+      console.error('Please check your Firebase configuration (client is offline).');
+    }
+  });
+}
+testFirestoreConnection();
 
 export interface BootstrapStatus {
   initialized: boolean;
@@ -280,20 +317,22 @@ export async function fetchFirestoreWorkspace(user: User): Promise<{
 
   try {
     const tSnap = await getDocs(query(collection(db, tenantsPath), limit(100)));
-    tenants = tSnap.docs.map((d) => {
-      const v = d.data();
-      return {
-        id: String(v.id || d.id),
-        name: String(v.name || 'Tenant'),
-        slug: String(v.slug || d.id),
-        ownerUid: String(v.ownerUid || user.uid),
-        plan: (v.plan as Tenant['plan']) || 'growth',
-        status: (v.status as Tenant['status']) || 'active',
-        pqcProfile: (v.pqcProfile as Tenant['pqcProfile']) || 'hybrid_x25519_mlkem768',
-        rateLimitRpm: Number(v.rateLimitRpm || 600),
-        createdAtIso: toIsoString(v.createdAt),
-      };
-    });
+    tenants = tSnap.docs
+      .map((d) => {
+        const v = d.data();
+        return {
+          id: String(v.id || d.id),
+          name: String(v.name || 'Tenant'),
+          slug: String(v.slug || d.id),
+          ownerUid: String(v.ownerUid || user.uid),
+          plan: (v.plan as Tenant['plan']) || 'growth',
+          status: (v.status as Tenant['status']) || 'active',
+          pqcProfile: (v.pqcProfile as Tenant['pqcProfile']) || 'hybrid_x25519_mlkem768',
+          rateLimitRpm: Number(v.rateLimitRpm || 600),
+          createdAtIso: toIsoString(v.createdAt),
+        };
+      })
+      .sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, tenantsPath);
   }
@@ -424,17 +463,27 @@ export async function fetchFirestoreWorkspace(user: User): Promise<{
 }
 
 export async function saveTenantToFirestore(tenant: Tenant, user: User) {
-  const path = `tenants/${tenant.id}`;
+  const safeId = tenant.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  const safeSlug = tenant.slug
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64) || 'tenant';
+  const safeName = tenant.name.trim().slice(0, 100) || 'Tenant Organization';
+  const safeRpm = Number.isFinite(tenant.rateLimitRpm)
+    ? Math.max(10, Math.min(1_000_000, Math.round(tenant.rateLimitRpm)))
+    : 600;
+  const path = `tenants/${safeId}`;
   try {
-    await setDoc(doc(db, 'tenants', tenant.id), {
-      id: tenant.id.slice(0, 64),
-      name: tenant.name.slice(0, 100),
-      slug: tenant.slug.slice(0, 64),
+    await setDoc(doc(db, 'tenants', safeId), {
+      id: safeId,
+      name: safeName,
+      slug: safeSlug,
       ownerUid: user.uid,
       plan: tenant.plan,
       status: tenant.status,
       pqcProfile: tenant.pqcProfile,
-      rateLimitRpm: Math.max(10, Math.min(1_000_000, tenant.rateLimitRpm)),
+      rateLimitRpm: safeRpm,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -452,6 +501,30 @@ export async function updateTenantPqcInFirestore(tenantId: string, pqcProfile: P
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateTenantStatusInFirestore(
+  tenantId: string,
+  status: Tenant['status']
+) {
+  const path = `tenants/${tenantId}`;
+  try {
+    await updateDoc(doc(db, 'tenants', tenantId), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteTenantInFirestore(tenantId: string) {
+  const path = `tenants/${tenantId}`;
+  try {
+    await deleteDoc(doc(db, 'tenants', tenantId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 

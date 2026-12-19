@@ -2,9 +2,11 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AlertCircle,
   AppWindow,
   Bell,
   Building2,
+  ChevronRight,
   ChevronsLeft,
   ChevronsRight,
   Cloud,
@@ -40,9 +42,27 @@ import { RustBlueprintSection } from './components/RustBlueprintSection';
 import { ServicesOpenApiSection } from './components/ServicesOpenApiSection';
 import { TrafficControlSection } from './components/TrafficControlSection';
 import {
+  extractControlPlaneError,
+  fetchPostgresWorkspace,
+  getSystemMode,
+  pgAppendAuditEvent,
+  pgCreateBroadcastMessage,
+  pgCreateOAuthClient,
+  pgCreateTenant,
+  pgDeleteService,
+  pgDeleteTenant,
+  pgRevokeOAuthClient,
+  pgUpdateService,
+  pgUpdateTenant,
+  pgUpsertService,
+  StorageMode,
+} from './lib/controlPlaneApi';
+import {
   auth,
   AuthenticatedSession,
   deleteServiceInFirestore,
+  deleteTenantInFirestore,
+  extractUserFacingFirestoreError,
   fetchFirestoreWorkspace,
   logoutUser,
   resolveAuthenticatedSession,
@@ -54,6 +74,7 @@ import {
   saveTenantToFirestore,
   updateServicePolicyInFirestore,
   updateTenantPqcInFirestore,
+  updateTenantStatusInFirestore,
 } from './lib/firebase';
 import {
   ApiSubSection,
@@ -142,16 +163,24 @@ function GatewayWorkspace() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [darkMode, setDarkMode] = useState(false);
 
-  // Production Auth & RBAC state (strictly enforced by Firebase Auth + Firestore)
+  // Production Auth, Storage Mode & RBAC state
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
   const [session, setSession] = useState<AuthenticatedSession | null>(null);
   const [role, setRole] = useState<UserRole>('readonly');
+  const [storageMode, setStorageMode] = useState<StorageMode>('firestore');
+  const [redisConnected, setRedisConnected] = useState(false);
 
   // Core Gateway state (zero dummy data — hydrated strictly from Firestore)
   const [tenants, setTenants] = useState<Tenant[]>([]);
-  const [activeTenantId, setActiveTenantId] = useState<string>('');
+  const [activeTenantId, setActiveTenantId] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('aegisgate_tenant_filter') || 'all';
+    } catch {
+      return 'all';
+    }
+  });
   const [services, setServices] = useState<GatewayService[]>([]);
   const [selectedApiId, setSelectedApiId] = useState<string>('');
   const [oauthClients, setOauthClients] = useState<OAuthClientRecord[]>([]);
@@ -161,10 +190,19 @@ function GatewayWorkspace() {
   const [docsFocusServiceId, setDocsFocusServiceId] = useState<string | null>(null);
   const [recentlyImportedApiId, setRecentlyImportedApiId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [errorNotice, setErrorNotice] = useState<string | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('aegisgate_tenant_filter', activeTenantId || 'all');
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeTenantId]);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
@@ -173,13 +211,14 @@ function GatewayWorkspace() {
         setSession(null);
         setRole('readonly');
         setTenants([]);
-        setActiveTenantId('');
+        setActiveTenantId('all');
         setServices([]);
         setSelectedApiId('');
         setOauthClients([]);
         setAuditEvents([]);
         setGatewayLogs([]);
         setBroadcastMessages([]);
+        setErrorNotice(null);
         setWorkspaceLoading(false);
         setAuthReady(true);
         return;
@@ -187,23 +226,76 @@ function GatewayWorkspace() {
 
       setFirebaseUser(user);
       setWorkspaceLoading(true);
+      setErrorNotice(null);
 
       try {
-        const resolved = await resolveAuthenticatedSession(user);
-        setSession(resolved);
-        setRole(resolved.role);
-        setAuthReady(true);
+        const modeInfo = await getSystemMode();
+        setStorageMode(modeInfo.mode);
+        setRedisConnected(modeInfo.redisConnected);
 
-        const cloud = await fetchFirestoreWorkspace(user);
-        setTenants(cloud.tenants);
-        setActiveTenantId(cloud.tenants[0]?.id || '');
-        setServices(cloud.services);
-        setSelectedApiId(cloud.services[0]?.id || '');
-        setOauthClients(cloud.oauthClients);
-        setAuditEvents(cloud.auditEvents);
-        setBroadcastMessages(cloud.broadcastMessages);
+        if (modeInfo.mode === 'postgres') {
+          const pgData = await fetchPostgresWorkspace(user);
+          setSession({
+            role: pgData.role,
+            provider: pgData.provider,
+            canMutate: pgData.canMutate,
+            displayName:
+              user.displayName ||
+              user.email?.split('@')[0] ||
+              (pgData.role === 'admin' ? 'Platform Admin' : 'Read-Only Viewer'),
+            email: user.email || '',
+          });
+          setRole(pgData.role);
+          setAuthReady(true);
+
+          setTenants(pgData.tenants);
+          setActiveTenantId((prev) => {
+            if (prev && prev !== 'all' && pgData.tenants.some((t) => t.id === prev)) {
+              return prev;
+            }
+            return 'all';
+          });
+          setServices(pgData.services);
+          setSelectedApiId((prev) =>
+            prev && pgData.services.some((s) => s.id === prev) ? prev : pgData.services[0]?.id || ''
+          );
+          setOauthClients(pgData.oauthClients);
+          setAuditEvents(pgData.auditEvents);
+          setBroadcastMessages(pgData.broadcastMessages);
+        } else {
+          if (modeInfo.postgresConfigured && !modeInfo.postgresConnected) {
+            setErrorNotice(
+              'DATABASE_URL is configured, but PostgreSQL is currently unreachable. Check DATABASE_URL and network access, then refresh.'
+            );
+          }
+          const resolved = await resolveAuthenticatedSession(user);
+          setSession(resolved);
+          setRole(resolved.role);
+          setAuthReady(true);
+
+          const cloud = await fetchFirestoreWorkspace(user);
+          setTenants(cloud.tenants);
+          setActiveTenantId((prev) => {
+            if (prev && prev !== 'all' && cloud.tenants.some((t) => t.id === prev)) {
+              return prev;
+            }
+            return 'all';
+          });
+          setServices(cloud.services);
+          setSelectedApiId((prev) =>
+            prev && cloud.services.some((s) => s.id === prev) ? prev : cloud.services[0]?.id || ''
+          );
+          setOauthClients(cloud.oauthClients);
+          setAuditEvents(cloud.auditEvents);
+          setBroadcastMessages(cloud.broadcastMessages);
+        }
       } catch (err) {
-        console.warn('Firestore workspace sync notice:', err);
+        console.warn('Workspace sync notice:', err);
+        setErrorNotice(
+          err instanceof Error && err.message && !err.message.includes('Firebase')
+            ? extractControlPlaneError(err, 'Failed to load workspace')
+            : extractUserFacingFirestoreError(err, 'Failed to load workspace')
+        );
         setAuthReady(true);
       } finally {
         setWorkspaceLoading(false);
@@ -213,16 +305,34 @@ function GatewayWorkspace() {
   }, []);
 
   const flashNotice = (msg: string) => {
+    setErrorNotice(null);
     setNotice(msg);
     window.setTimeout(() => {
       setNotice((curr) => (curr === msg ? null : curr));
     }, 4500);
   };
 
+  const flashError = (msg: string) => {
+    setNotice(null);
+    setErrorNotice(msg);
+  };
+
   const isAdmin = role === 'admin' && Boolean(session?.canMutate) && Boolean(firebaseUser);
   const currentActor = session?.email || firebaseUser?.email || 'authenticated-user';
 
-  const scopedServices = useMemo(() => services, [services]);
+  const tenantMap = useMemo(() => {
+    const map = new Map<string, Tenant>();
+    tenants.forEach((t) => map.set(t.id, t));
+    return map;
+  }, [tenants]);
+
+  const isAllTenantsView = !activeTenantId || activeTenantId === 'all';
+  const activeFilterTenant = !isAllTenantsView ? tenantMap.get(activeTenantId) : undefined;
+
+  const scopedServices = useMemo(() => {
+    if (isAllTenantsView) return services;
+    return services.filter((s) => s.tenantId === activeTenantId);
+  }, [services, activeTenantId, isAllTenantsView]);
 
   const activeApi = useMemo(() => {
     return scopedServices.find((s) => s.id === selectedApiId) || scopedServices[0];
@@ -232,7 +342,8 @@ function GatewayWorkspace() {
     event: string,
     category: AuditEventRecord['category'],
     detail: string,
-    api?: GatewayService
+    api?: GatewayService,
+    persistRemote = true
   ) => {
     if (!isAdmin) return;
     const record: AuditEventRecord = {
@@ -247,9 +358,16 @@ function GatewayWorkspace() {
       detail,
     };
     setAuditEvents((prev) => [record, ...prev]);
-    void saveAuditEventToFirestore(record).catch((err) =>
-      console.warn('Audit event persistence warning:', err)
-    );
+    if (!persistRemote) return;
+    if (storageMode === 'postgres' && firebaseUser) {
+      void pgAppendAuditEvent(firebaseUser, record, api?.tenantId || null).catch((err) =>
+        console.warn('Audit event persistence warning:', err)
+      );
+    } else {
+      void saveAuditEventToFirestore(record).catch((err) =>
+        console.warn('Audit event persistence warning:', err)
+      );
+    }
   };
 
   const handleUpdateApi = (
@@ -268,11 +386,12 @@ function GatewayWorkspace() {
       })
     );
     if (updatedTarget) {
-      void updateServicePolicyInFirestore(apiId, {
+      const patch = {
         name: updatedTarget.name,
         version: updatedTarget.version,
         description: updatedTarget.description,
         status: updatedTarget.status,
+        upstreamBaseUrl: updatedTarget.upstreamBaseUrl,
         loadBalancerAlgo: updatedTarget.loadBalancerAlgo,
         rateLimitRpm: updatedTarget.rateLimitRpm,
         rateLimitBurst: updatedTarget.rateLimitBurst,
@@ -280,7 +399,17 @@ function GatewayWorkspace() {
         meshMtlsEnabled: updatedTarget.meshMtlsEnabled,
         oauthRequired: updatedTarget.oauthRequired,
         pqcCipherSuite: updatedTarget.pqcCipherSuite,
-      }).catch((err) => console.warn('Service update sync warning:', err));
+      };
+      if (storageMode === 'postgres') {
+        void pgUpdateService(firebaseUser, apiId, patch, tenants).catch((err) =>
+          flashError(extractControlPlaneError(err, `Failed to update "${updatedTarget?.name || 'API'}" in PostgreSQL`))
+        );
+      } else {
+        const { upstreamBaseUrl: _omit, ...fsPatch } = patch;
+        void updateServicePolicyInFirestore(apiId, fsPatch).catch((err) =>
+          console.warn('Service update sync warning:', err)
+        );
+      }
     }
     if (auditSummary) {
       const refApi = updatedTarget || services.find((s) => s.id === apiId);
@@ -315,80 +444,215 @@ function GatewayWorkspace() {
     flashNotice(`Rolled back "${target.name}" to ${revisionLabel}.`);
   };
 
-  const handleAddTenant = (draft: Omit<Tenant, 'id' | 'ownerUid' | 'createdAtIso'>) => {
-    if (!isAdmin || !firebaseUser) return;
-    const created: Tenant = {
-      ...draft,
-      id: `ten_${draft.slug.replace(/-/g, '_')}_${Date.now().toString(36).slice(-4)}`,
-      ownerUid: firebaseUser.uid,
-      createdAtIso: new Date().toISOString(),
-    };
-    setTenants((prev) => [created, ...prev]);
-    setActiveTenantId(created.id);
-    void saveTenantToFirestore(created, firebaseUser).catch((err) =>
-      console.warn('Tenant persistence warning:', err)
-    );
-    appendAudit('TENANT_CREATED', 'PORTAL', `Provisioned tenant "${created.name}" (/t/${created.slug}).`);
-    flashNotice(`Tenant "${created.name}" provisioned with prefix /t/${created.slug}.`);
+  const handleAddTenant = async (
+    draft: Omit<Tenant, 'id' | 'ownerUid' | 'createdAtIso'>
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!isAdmin || !firebaseUser) {
+      const msg = 'Administrator sign-in (Email/Password) is required to create tenants.';
+      flashError(msg);
+      return { ok: false, error: msg };
+    }
+    try {
+      let savedTenant: Tenant;
+      if (storageMode === 'postgres') {
+        savedTenant = await pgCreateTenant(firebaseUser, draft);
+      } else {
+        savedTenant = {
+          ...draft,
+          id: `ten_${draft.slug.replace(/-/g, '_').slice(0, 40)}_${Date.now().toString(36)}`,
+          ownerUid: firebaseUser.uid,
+          createdAtIso: new Date().toISOString(),
+        };
+        await saveTenantToFirestore(savedTenant, firebaseUser);
+      }
+      setTenants((prev) => [...prev, savedTenant]);
+      setActiveTenantId(savedTenant.id);
+      appendAudit(
+        'TENANT_CREATED',
+        'PORTAL',
+        `Provisioned tenant "${savedTenant.name}" (/t/${savedTenant.slug}).`,
+        undefined,
+        storageMode !== 'postgres'
+      );
+      flashNotice(
+        `Saved tenant "${savedTenant.name}" (/t/${savedTenant.slug}) to ${
+          storageMode === 'postgres' ? 'PostgreSQL (active in gateway)' : 'Firestore'
+        }.`
+      );
+      return { ok: true };
+    } catch (err) {
+      const msg =
+        storageMode === 'postgres'
+          ? extractControlPlaneError(err, `Failed to save tenant "${draft.name}"`)
+          : extractUserFacingFirestoreError(err, `Failed to save tenant "${draft.name}"`);
+      flashError(msg);
+      return { ok: false, error: msg };
+    }
   };
 
-  const handleRegisterService = (service: GatewayService) => {
+  const handleToggleTenantStatus = async (tenantId: string) => {
     if (!isAdmin || !firebaseUser) return;
-    const withOwner: GatewayService = {
-      ...service,
-      ownerUid: firebaseUser.uid,
-    };
-    setServices((prev) => [withOwner, ...prev]);
-    setSelectedApiId(withOwner.id);
-    void saveServiceToFirestore(withOwner, firebaseUser).catch((err) =>
-      console.warn('Service persistence warning:', err)
-    );
-    appendAudit(
-      'OPENAPI_IMPORTED',
-      'DEPLOYMENT',
-      `Auto-mapped ${service.routes.length} routes from OpenAPI spec into ${service.contextPath}.`,
-      withOwner
-    );
-    flashNotice(`Auto-mapped "${service.name}" (${service.routes.length} routes) to gateway & tenant docs.`);
+    const target = tenants.find((t) => t.id === tenantId);
+    if (!target) return;
+    const nextStatus: Tenant['status'] = target.status === 'active' ? 'suspended' : 'active';
+    try {
+      if (storageMode === 'postgres') {
+        await pgUpdateTenant(firebaseUser, tenantId, { status: nextStatus });
+      } else {
+        await updateTenantStatusInFirestore(tenantId, nextStatus);
+      }
+      setTenants((prev) =>
+        prev.map((t) => (t.id === tenantId ? { ...t, status: nextStatus } : t))
+      );
+      appendAudit(
+        nextStatus === 'active' ? 'TENANT_ACTIVATED' : 'TENANT_SUSPENDED',
+        'PORTAL',
+        `Switched tenant "${target.name}" runtime status to ${nextStatus}.`,
+        undefined,
+        storageMode !== 'postgres'
+      );
+      flashNotice(`Tenant "${target.name}" is now ${nextStatus === 'active' ? 'Live' : 'Suspended'}.`);
+    } catch (err) {
+      flashError(
+        storageMode === 'postgres'
+          ? extractControlPlaneError(err, `Failed to update "${target.name}"`)
+          : extractUserFacingFirestoreError(err, `Failed to update "${target.name}"`)
+      );
+    }
+  };
+
+  const handleDeleteTenant = async (tenantId: string) => {
+    if (!isAdmin || !firebaseUser) return;
+    const target = tenants.find((t) => t.id === tenantId);
+    if (!target) return;
+    try {
+      if (storageMode === 'postgres') {
+        await pgDeleteTenant(firebaseUser, tenantId);
+      } else {
+        await deleteTenantInFirestore(tenantId);
+      }
+      setTenants((prev) => prev.filter((t) => t.id !== tenantId));
+      setActiveTenantId((prev) => (prev === tenantId ? 'all' : prev));
+      appendAudit(
+        'TENANT_DELETED',
+        'PORTAL',
+        `Deleted empty tenant "${target.name}".`,
+        undefined,
+        storageMode !== 'postgres'
+      );
+      flashNotice(`Deleted tenant "${target.name}".`);
+    } catch (err) {
+      flashError(
+        storageMode === 'postgres'
+          ? extractControlPlaneError(err, `Failed to delete "${target.name}"`)
+          : extractUserFacingFirestoreError(err, `Failed to delete "${target.name}"`)
+      );
+    }
+  };
+
+  const handleRegisterService = async (service: GatewayService): Promise<GatewayService | null> => {
+    if (!isAdmin || !firebaseUser) return null;
+    try {
+      let savedService: GatewayService;
+      if (storageMode === 'postgres') {
+        savedService = await pgUpsertService(firebaseUser, service, environment, tenants);
+      } else {
+        savedService = {
+          ...service,
+          ownerUid: firebaseUser.uid,
+        };
+        await saveServiceToFirestore(savedService, firebaseUser);
+      }
+      setServices((prev) => [savedService, ...prev.filter((s) => s.id !== savedService.id)]);
+      setSelectedApiId(savedService.id);
+      appendAudit(
+        'OPENAPI_IMPORTED',
+        'DEPLOYMENT',
+        `Auto-mapped ${savedService.routes.length} routes from OpenAPI spec into ${savedService.contextPath}.`,
+        savedService,
+        storageMode !== 'postgres'
+      );
+      flashNotice(
+        `Saved "${savedService.name}" (${savedService.routes.length} routes) to ${
+          storageMode === 'postgres' ? 'PostgreSQL (auto-syncing to Rust gateway)' : 'Firestore'
+        }.`
+      );
+      return savedService;
+    } catch (err) {
+      flashError(
+        storageMode === 'postgres'
+          ? extractControlPlaneError(err, `Failed to save service "${service.name}"`)
+          : extractUserFacingFirestoreError(err, `Failed to save service "${service.name}"`)
+      );
+      return null;
+    }
   };
 
   const handleToggleServiceStatus = (serviceId: string) => {
     if (!isAdmin || !firebaseUser) return;
-    setServices((prev) =>
-      prev.map((s) => {
-        if (s.id !== serviceId) return s;
-        const nextStatus = s.status === 'active' ? 'paused' : 'active';
-        void updateServicePolicyInFirestore(serviceId, { status: nextStatus }).catch((err) =>
-          console.warn('Status sync warning:', err)
+    const target = services.find((s) => s.id === serviceId);
+    if (!target) return;
+    const nextStatus = target.status === 'active' ? 'paused' : 'active';
+    const promise =
+      storageMode === 'postgres'
+        ? pgUpdateService(firebaseUser, serviceId, { status: nextStatus }, tenants)
+        : updateServicePolicyInFirestore(serviceId, { status: nextStatus });
+    void promise
+      .then(() => {
+        setServices((prev) =>
+          prev.map((s) => (s.id === serviceId ? { ...s, status: nextStatus } : s))
         );
         appendAudit(
           nextStatus === 'active' ? 'API_STARTED' : 'API_STOPPED',
           'DEPLOYMENT',
-          `Switched "${s.name}" runtime state to ${nextStatus}.`,
-          s
+          `Switched "${target.name}" runtime state to ${nextStatus}.`,
+          target
         );
-        return { ...s, status: nextStatus };
+        flashNotice(`"${target.name}" is now ${nextStatus}.`);
       })
-    );
+      .catch((err) =>
+        flashError(
+          storageMode === 'postgres'
+            ? extractControlPlaneError(err, `Failed to toggle status for "${target.name}"`)
+            : extractUserFacingFirestoreError(err, `Failed to toggle status for "${target.name}"`)
+        )
+      );
   };
 
   const handleDeleteService = (serviceId: string) => {
     if (!isAdmin || !firebaseUser) return;
     const target = services.find((s) => s.id === serviceId);
-    setServices((prev) => {
-      const remaining = prev.filter((s) => s.id !== serviceId);
-      if (selectedApiId === serviceId) {
-        setSelectedApiId(remaining[0]?.id || '');
-      }
-      return remaining;
-    });
-    void deleteServiceInFirestore(serviceId).catch((err) =>
-      console.warn('Service delete sync warning:', err)
-    );
-    if (target) {
-      appendAudit('API_DELETED', 'DEPLOYMENT', `Removed "${target.name}" from Pingora routing table.`, target);
-    }
-    flashNotice('Backend service removed from gateway routing table.');
+    const promise =
+      storageMode === 'postgres'
+        ? pgDeleteService(firebaseUser, serviceId)
+        : deleteServiceInFirestore(serviceId);
+    void promise
+      .then(() => {
+        setServices((prev) => {
+          const remaining = prev.filter((s) => s.id !== serviceId);
+          if (selectedApiId === serviceId) {
+            setSelectedApiId(remaining[0]?.id || '');
+          }
+          return remaining;
+        });
+        if (target) {
+          appendAudit(
+            'API_DELETED',
+            'DEPLOYMENT',
+            `Removed "${target.name}" from Pingora routing table.`,
+            target,
+            storageMode !== 'postgres'
+          );
+        }
+        flashNotice('Backend service removed from gateway routing table.');
+      })
+      .catch((err) =>
+        flashError(
+          storageMode === 'postgres'
+            ? extractControlPlaneError(err, 'Failed to delete service')
+            : extractUserFacingFirestoreError(err, 'Failed to delete service')
+        )
+      );
   };
 
   const handleUpdateServicePolicy = (
@@ -404,9 +668,15 @@ function GatewayWorkspace() {
     setServices((prev) =>
       prev.map((s) => (s.id === serviceId ? { ...s, ...patch } : s))
     );
-    void updateServicePolicyInFirestore(serviceId, patch).catch((err) =>
-      console.warn('Policy sync warning:', err)
-    );
+    if (storageMode === 'postgres') {
+      void pgUpdateService(firebaseUser, serviceId, patch, tenants).catch((err) =>
+        flashError(extractControlPlaneError(err, 'Failed to update service policy'))
+      );
+    } else {
+      void updateServicePolicyInFirestore(serviceId, patch).catch((err) =>
+        console.warn('Policy sync warning:', err)
+      );
+    }
   };
 
   const handleToggleNodeHealth = (serviceId: string, nodeId: string) => {
@@ -424,27 +694,43 @@ function GatewayWorkspace() {
     );
   };
 
-  const handleUpdateTenantPqc = (tenantId: string, pqcProfile: PqcProfile) => {
+  const handleUpdateTenantPqc = async (tenantId: string, pqcProfile: PqcProfile) => {
     if (!isAdmin || !firebaseUser) return;
-    setTenants((prev) =>
-      prev.map((t) => (t.id === tenantId ? { ...t, pqcProfile } : t))
-    );
-    void updateTenantPqcInFirestore(tenantId, pqcProfile).catch((err) =>
-      console.warn('Tenant PQC sync warning:', err)
-    );
-    const cipherLabel =
-      pqcProfile === 'strict_mlkem1024'
-        ? 'TLSv1.3 / ML-KEM-1024 + ML-DSA-87'
-        : pqcProfile === 'hybrid_x25519_mlkem768'
-          ? 'TLSv1.3 / X25519MLKEM768 + ML-DSA-65'
-          : 'TLSv1.3 / X25519';
-    setServices((prev) =>
-      prev.map((s) =>
-        s.tenantId === tenantId ? { ...s, pqcCipherSuite: cipherLabel } : s
-      )
-    );
-    appendAudit('PQC_TLS_UPDATED', 'SECURITY', `Updated Post-Quantum TLS policy to ${cipherLabel}.`);
-    flashNotice(`Updated Post-Quantum TLS policy to ${cipherLabel}.`);
+    try {
+      if (storageMode === 'postgres') {
+        await pgUpdateTenant(firebaseUser, tenantId, { pqcProfile });
+      } else {
+        await updateTenantPqcInFirestore(tenantId, pqcProfile);
+      }
+      setTenants((prev) =>
+        prev.map((t) => (t.id === tenantId ? { ...t, pqcProfile } : t))
+      );
+      const cipherLabel =
+        pqcProfile === 'strict_mlkem1024'
+          ? 'TLSv1.3 / ML-KEM-1024 + ML-DSA-87'
+          : pqcProfile === 'hybrid_x25519_mlkem768'
+            ? 'TLSv1.3 / X25519MLKEM768 + ML-DSA-65'
+            : 'TLSv1.3 / X25519';
+      setServices((prev) =>
+        prev.map((s) =>
+          s.tenantId === tenantId ? { ...s, pqcCipherSuite: cipherLabel } : s
+        )
+      );
+      appendAudit(
+        'PQC_TLS_UPDATED',
+        'SECURITY',
+        `Updated Post-Quantum TLS policy to ${cipherLabel}.`,
+        undefined,
+        storageMode !== 'postgres'
+      );
+      flashNotice(`Updated Post-Quantum TLS policy to ${cipherLabel}.`);
+    } catch (err) {
+      flashError(
+        storageMode === 'postgres'
+          ? extractControlPlaneError(err, 'Failed to update PQC TLS policy')
+          : extractUserFacingFirestoreError(err, 'Failed to update PQC TLS policy')
+      );
+    }
   };
 
   const handleUpdateServiceMesh = (
@@ -455,55 +741,113 @@ function GatewayWorkspace() {
     setServices((prev) =>
       prev.map((s) => (s.id === serviceId ? { ...s, ...patch } : s))
     );
-    const firestorePatch: Partial<Pick<GatewayService, 'meshMtlsEnabled' | 'oauthRequired'>> = {};
-    if (patch.meshMtlsEnabled !== undefined) firestorePatch.meshMtlsEnabled = patch.meshMtlsEnabled;
-    if (patch.oauthRequired !== undefined) firestorePatch.oauthRequired = patch.oauthRequired;
-    if (Object.keys(firestorePatch).length > 0) {
-      void updateServicePolicyInFirestore(serviceId, firestorePatch).catch((err) =>
-        console.warn('Mesh update sync warning:', err)
+    const persistPatch: Partial<Pick<GatewayService, 'meshMtlsEnabled' | 'oauthRequired'>> = {};
+    if (patch.meshMtlsEnabled !== undefined) persistPatch.meshMtlsEnabled = patch.meshMtlsEnabled;
+    if (patch.oauthRequired !== undefined) persistPatch.oauthRequired = patch.oauthRequired;
+    if (Object.keys(persistPatch).length > 0) {
+      const promise =
+        storageMode === 'postgres'
+          ? pgUpdateService(firebaseUser, serviceId, persistPatch, tenants)
+          : updateServicePolicyInFirestore(serviceId, persistPatch);
+      void promise.catch((err) =>
+        flashError(
+          storageMode === 'postgres'
+            ? extractControlPlaneError(err, 'Failed to update mesh policy')
+            : extractUserFacingFirestoreError(err, 'Failed to update mesh policy')
+        )
       );
     }
   };
 
-  const handleCreateOAuthClient = (client: OAuthClientRecord) => {
+  const handleCreateOAuthClient = async (client: OAuthClientRecord) => {
     if (!isAdmin || !firebaseUser) return;
-    const withOwner: OAuthClientRecord = {
-      ...client,
-      ownerUid: firebaseUser.uid,
-    };
-    setOauthClients((prev) => [withOwner, ...prev]);
-    void saveOAuthClientToFirestore(withOwner, firebaseUser).catch((err) =>
-      console.warn('OAuth client persistence warning:', err)
-    );
-    appendAudit('OAUTH2_CLIENT_CREATED', 'SECURITY', `Issued OAuth2 application "${client.name}".`);
-    flashNotice(`Issued OAuth2 client "${client.name}".`);
+    try {
+      let savedClient: OAuthClientRecord;
+      if (storageMode === 'postgres') {
+        savedClient = await pgCreateOAuthClient(firebaseUser, client);
+      } else {
+        savedClient = {
+          ...client,
+          ownerUid: firebaseUser.uid,
+        };
+        await saveOAuthClientToFirestore(savedClient, firebaseUser);
+      }
+      setOauthClients((prev) => [savedClient, ...prev]);
+      appendAudit(
+        'OAUTH2_CLIENT_CREATED',
+        'SECURITY',
+        `Issued OAuth2 application "${savedClient.name}".`,
+        undefined,
+        storageMode !== 'postgres'
+      );
+      flashNotice(`Issued OAuth2 client "${savedClient.name}".`);
+    } catch (err) {
+      flashError(
+        storageMode === 'postgres'
+          ? extractControlPlaneError(err, `Failed to save OAuth2 client "${client.name}"`)
+          : extractUserFacingFirestoreError(err, `Failed to save OAuth2 client "${client.name}"`)
+      );
+    }
   };
 
-  const handleRevokeOAuthClient = (clientId: string) => {
+  const handleRevokeOAuthClient = async (clientId: string) => {
     if (!isAdmin || !firebaseUser) return;
-    setOauthClients((prev) =>
-      prev.map((c) => (c.id === clientId ? { ...c, status: 'revoked' } : c))
-    );
-    void revokeOAuthClientInFirestore(clientId).catch((err) =>
-      console.warn('OAuth revoke sync warning:', err)
-    );
-    appendAudit('OAUTH2_CLIENT_REVOKED', 'SECURITY', `Revoked OAuth2 client ${clientId}.`);
-    flashNotice('OAuth2 client revoked.');
+    try {
+      if (storageMode === 'postgres') {
+        await pgRevokeOAuthClient(firebaseUser, clientId);
+      } else {
+        await revokeOAuthClientInFirestore(clientId);
+      }
+      setOauthClients((prev) =>
+        prev.map((c) => (c.id === clientId ? { ...c, status: 'revoked' } : c))
+      );
+      appendAudit(
+        'OAUTH2_CLIENT_REVOKED',
+        'SECURITY',
+        `Revoked OAuth2 client ${clientId}.`,
+        undefined,
+        storageMode !== 'postgres'
+      );
+      flashNotice('OAuth2 client revoked.');
+    } catch (err) {
+      flashError(
+        storageMode === 'postgres'
+          ? extractControlPlaneError(err, 'Failed to revoke OAuth2 client')
+          : extractUserFacingFirestoreError(err, 'Failed to revoke OAuth2 client')
+      );
+    }
   };
 
-  const handleSendMessage = (draft: Omit<BroadcastMessage, 'id' | 'sentAt'>) => {
+  const handleSendMessage = async (draft: Omit<BroadcastMessage, 'id' | 'sentAt'>) => {
     if (!isAdmin || !firebaseUser) return;
-    const created: BroadcastMessage = {
-      ...draft,
-      id: `msg_${Date.now().toString(36)}`,
-      sentAt: new Date().toLocaleTimeString(),
-    };
-    setBroadcastMessages((prev) => [created, ...prev]);
-    void saveBroadcastMessageToFirestore(created).catch((err) =>
-      console.warn('Broadcast message persistence warning:', err)
-    );
-    appendAudit('BROADCAST_SENT', 'PORTAL', `Broadcast "${created.title}" to ${created.audience}.`);
-    flashNotice(`Broadcast sent via ${created.channel}.`);
+    try {
+      let savedMsg: BroadcastMessage;
+      if (storageMode === 'postgres') {
+        savedMsg = await pgCreateBroadcastMessage(firebaseUser, draft);
+      } else {
+        savedMsg = {
+          ...draft,
+          id: `msg_${Date.now().toString(36)}`,
+          sentAt: new Date().toLocaleTimeString(),
+        };
+        await saveBroadcastMessageToFirestore(savedMsg);
+      }
+      setBroadcastMessages((prev) => [savedMsg, ...prev]);
+      appendAudit(
+        'BROADCAST_SENT',
+        'PORTAL',
+        `Broadcast "${savedMsg.title}" to ${savedMsg.audience}.`,
+        undefined,
+        storageMode !== 'postgres'
+      );
+      flashNotice(`Broadcast sent via ${savedMsg.channel}.`);
+    } catch (err) {
+      flashError(
+        storageMode === 'postgres'
+          ? extractControlPlaneError(err, 'Failed to send broadcast message')
+          : extractUserFacingFirestoreError(err, 'Failed to send broadcast message')
+      );
+    }
   };
 
   const handleRecordLog = (entry: GatewayLogEntry) => {
@@ -534,8 +878,8 @@ function GatewayWorkspace() {
 
   const primaryRailBody = (isMobile = false) => (
     <div className="flex flex-col h-full bg-[#1D1E38] text-slate-200 select-none">
-      {/* Environment Switcher */}
-      <div className={`px-3 pt-3.5 pb-2.5 ${sidebarCollapsed && !isMobile ? 'px-2' : ''}`}>
+      {/* Environment & Tenant View Switchers */}
+      <div className={`px-3 pt-3.5 pb-2.5 space-y-2 ${sidebarCollapsed && !isMobile ? 'px-2' : ''}`}>
         {sidebarCollapsed && !isMobile ? (
           <button
             type="button"
@@ -550,33 +894,73 @@ function GatewayWorkspace() {
             <Rocket className="w-4 h-4 text-indigo-300" />
           </button>
         ) : (
-          <div className="rounded-lg border border-white/15 bg-[#16172E] px-3 py-2">
-            <label
-              htmlFor={isMobile ? 'env-select-mobile' : 'env-select-desktop'}
-              className="block text-[10px] font-medium text-slate-400 leading-none mb-1"
-            >
-              Environment
-            </label>
-            <div className="flex items-center gap-2">
-              <Rocket className="w-3.5 h-3.5 text-rose-300 shrink-0" />
-              <select
-                id={isMobile ? 'env-select-mobile' : 'env-select-desktop'}
-                value={environment}
-                onChange={(e) => setEnvironment(e.target.value as EnvironmentId)}
-                className="w-full bg-transparent text-xs font-semibold text-white focus:outline-none cursor-pointer"
+          <>
+            <div className="rounded-lg border border-white/15 bg-[#16172E] px-3 py-2">
+              <label
+                htmlFor={isMobile ? 'env-select-mobile' : 'env-select-desktop'}
+                className="block text-[10px] font-medium text-slate-400 leading-none mb-1"
               >
-                <option value="prod" className="bg-[#1D1E38] text-white">
-                  Prod
-                </option>
-                <option value="staging" className="bg-[#1D1E38] text-white">
-                  Staging
-                </option>
-                <option value="dev" className="bg-[#1D1E38] text-white">
-                  Dev
-                </option>
-              </select>
+                Environment
+              </label>
+              <div className="flex items-center gap-2">
+                <Rocket className="w-3.5 h-3.5 text-rose-300 shrink-0" />
+                <select
+                  id={isMobile ? 'env-select-mobile' : 'env-select-desktop'}
+                  value={environment}
+                  onChange={(e) => setEnvironment(e.target.value as EnvironmentId)}
+                  className="w-full bg-transparent text-xs font-semibold text-white focus:outline-none cursor-pointer"
+                >
+                  <option value="prod" className="bg-[#1D1E38] text-white">
+                    Prod
+                  </option>
+                  <option value="staging" className="bg-[#1D1E38] text-white">
+                    Staging
+                  </option>
+                  <option value="dev" className="bg-[#1D1E38] text-white">
+                    Dev
+                  </option>
+                </select>
+              </div>
             </div>
-          </div>
+
+            <div className="rounded-lg border border-white/15 bg-[#16172E] px-3 py-2">
+              <label
+                htmlFor={isMobile ? 'tenant-filter-mobile' : 'tenant-filter-desktop'}
+                className="flex items-center justify-between text-[10px] font-medium text-slate-400 leading-none mb-1"
+              >
+                <span>Tenant View</span>
+                <span className="font-mono text-emerald-300/90">all live</span>
+              </label>
+              <div className="flex items-center gap-2">
+                <Building2 className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+                <select
+                  id={isMobile ? 'tenant-filter-mobile' : 'tenant-filter-desktop'}
+                  data-testid={isMobile ? 'tenant-filter-mobile' : 'tenant-filter-desktop'}
+                  value={isAllTenantsView ? 'all' : activeTenantId}
+                  onChange={(e) => {
+                    const nextTenant = e.target.value;
+                    setActiveTenantId(nextTenant);
+                    if (nextTenant !== 'all') {
+                      const firstForTenant = services.find((s) => s.tenantId === nextTenant);
+                      if (firstForTenant) {
+                        setSelectedApiId(firstForTenant.id);
+                      }
+                    }
+                  }}
+                  className="w-full bg-transparent text-xs font-semibold text-white focus:outline-none cursor-pointer truncate"
+                >
+                  <option value="all" className="bg-[#1D1E38] text-white">
+                    All Tenants ({tenants.length})
+                  </option>
+                  {tenants.map((t) => (
+                    <option key={t.id} value={t.id} className="bg-[#1D1E38] text-white">
+                      {t.name} (/t/{t.slug})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </>
         )}
       </div>
 
@@ -690,11 +1074,14 @@ function GatewayWorkspace() {
               onChange={(e) => setSelectedApiId(e.target.value)}
               className="flex-1 min-w-0 bg-transparent text-xs font-semibold text-white focus:outline-none cursor-pointer truncate"
             >
-              {scopedServices.map((svc) => (
-                <option key={svc.id} value={svc.id} className="bg-[#121329] text-white">
-                  {svc.name}
-                </option>
-              ))}
+              {scopedServices.map((svc) => {
+                const t = tenantMap.get(svc.tenantId);
+                return (
+                  <option key={svc.id} value={svc.id} className="bg-[#121329] text-white">
+                    {svc.name}{t ? ` · /t/${t.slug}` : ''}
+                  </option>
+                );
+              })}
             </select>
           </div>
 
@@ -1003,6 +1390,28 @@ function GatewayWorkspace() {
             </div>
           )}
 
+          {/* Persistent Firestore Error Alert Banner */}
+          {errorNotice && (
+            <div
+              role="alert"
+              data-testid="workspace-error-banner"
+              className="mx-4 sm:mx-8 mt-4 px-4 py-3 text-xs font-medium rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 text-red-800 dark:text-red-200 flex items-start justify-between gap-3"
+            >
+              <span className="inline-flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                <span>{errorNotice}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setErrorNotice(null)}
+                aria-label="Dismiss error"
+                className="text-red-700 dark:text-red-300 hover:opacity-75 shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Non-blocking Status Confirmation Notice */}
           {notice && (
             <div
@@ -1021,6 +1430,53 @@ function GatewayWorkspace() {
             </div>
           )}
 
+          {/* Clean Context Breadcrumb Bar when editing an API */}
+          {showApiSubRail && activeApi && (
+            <div className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-8 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setPrimarySection('settings')}
+                  className="inline-flex items-center gap-1 font-medium text-slate-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400"
+                >
+                  <Building2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>{tenantMap.get(activeApi.tenantId)?.name || activeApi.tenantId}</span>
+                </button>
+                <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <span className="font-mono text-slate-500 dark:text-slate-400">
+                  /t/{tenantMap.get(activeApi.tenantId)?.slug || 'tenant'}
+                </span>
+                <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {activeApi.name}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {scopedServices.length > 1 && (
+                  <select
+                    aria-label="Switch active API"
+                    value={activeApi.id}
+                    onChange={(e) => setSelectedApiId(e.target.value)}
+                    className="px-2.5 py-1 text-xs rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  >
+                    {scopedServices.map((svc) => (
+                      <option key={svc.id} value={svc.id}>
+                        {svc.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setApiCatalogMode(true)}
+                  className="px-2.5 py-1 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  All APIs
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Main Routed Workspace */}
           <div className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1320px] w-full mx-auto">
             <AnimatePresence mode="wait">
@@ -1034,7 +1490,7 @@ function GatewayWorkspace() {
                 {workspaceLoading ? (
                   <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-12 text-center space-y-2">
                     <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-                      Loading workspace from Firestore...
+                      Loading workspace from {storageMode === 'postgres' ? 'PostgreSQL' : 'Firestore'}...
                     </p>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
                       Syncing tenants, gateway services, OAuth2 clients, and audit records.
@@ -1049,6 +1505,11 @@ function GatewayWorkspace() {
                         activeTenantId={activeTenantId}
                         services={services}
                         onSelectTenant={setActiveTenantId}
+                        onOpenTenantApis={(tenantId) => {
+                          setActiveTenantId(tenantId);
+                          setPrimarySection('apis');
+                          setApiCatalogMode(true);
+                        }}
                         onAddTenant={handleAddTenant}
                         onNavigate={setPrimarySection}
                       />
@@ -1056,44 +1517,65 @@ function GatewayWorkspace() {
 
                     {primarySection === 'apis' && (apiCatalogMode || !activeApi) && (
                       <div className="space-y-4">
-                        {activeApi && (
-                          <div className="flex items-center justify-between gap-3">
-                            <div>
-                              <h1 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-                                {isAdmin ? 'APIs & OpenAPI Auto-Mapper' : 'Published API Catalog'}
-                              </h1>
-                              <p className="text-xs text-slate-500 dark:text-slate-400">
-                                {isAdmin
-                                  ? 'Upload openapi.json to auto-register routes, or click Configure on any API to open its console.'
-                                  : 'Inspect registered gateway services and their mapped endpoints.'}
-                              </p>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => setApiCatalogMode(false)}
-                              className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
-                            >
-                              Back to {activeApi.name}
-                            </button>
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div>
+                            <h1 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+                              {isAdmin ? 'APIs & OpenAPI Auto-Mapper' : 'Published API Catalog'}
+                            </h1>
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              {activeFilterTenant
+                                ? `Filtered to tenant "${activeFilterTenant.name}" (/t/${activeFilterTenant.slug}). All other tenants remain live on the gateway.`
+                                : isAdmin
+                                  ? 'Showing APIs across all tenants. Upload openapi.json to register routes, or click Configure on any API.'
+                                  : 'Inspect registered gateway services across all tenants.'}
+                            </p>
                           </div>
-                        )}
+                          <div className="flex items-center gap-2">
+                            {!isAllTenantsView && (
+                              <button
+                                type="button"
+                                onClick={() => setActiveTenantId('all')}
+                                className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                              >
+                                Show All Tenants
+                              </button>
+                            )}
+                            {activeApi && (
+                              <button
+                                type="button"
+                                onClick={() => setApiCatalogMode(false)}
+                                className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                              >
+                                Back to {activeApi.name}
+                              </button>
+                            )}
+                          </div>
+                        </div>
                         <ServicesOpenApiSection
                           role={role}
                           environment={environment}
                           tenants={tenants}
                           activeTenantId={activeTenantId}
-                          services={services}
-                          onRegisterService={handleRegisterService}
+                          services={scopedServices}
+                          onRegisterService={(svc) => {
+                            void handleRegisterService(svc);
+                          }}
                           onRegisterAndOpenCanvas={(svc) => {
-                            handleRegisterService(svc);
-                            setSelectedApiId(svc.id);
-                            setRecentlyImportedApiId(svc.id);
-                            setApiCatalogMode(false);
-                            setApiSubSection('design');
+                            void handleRegisterService(svc).then((saved) => {
+                              if (!saved) return;
+                              setSelectedApiId(saved.id);
+                              setRecentlyImportedApiId(saved.id);
+                              setApiCatalogMode(false);
+                              setApiSubSection('design');
+                            });
                           }}
                           onToggleServiceStatus={handleToggleServiceStatus}
                           onDeleteService={handleDeleteService}
                           onSelectApiForConfig={(serviceId) => {
+                            const targetSvc = services.find((s) => s.id === serviceId);
+                            if (targetSvc) {
+                              setActiveTenantId(targetSvc.tenantId);
+                            }
                             setSelectedApiId(serviceId);
                             setApiCatalogMode(false);
                             setApiSubSection('design');
@@ -1226,13 +1708,27 @@ function GatewayWorkspace() {
                         mode={primarySection}
                         environment={environment}
                         role={role}
+                        storageMode={storageMode}
+                        redisConnected={redisConnected}
                         tenants={tenants}
+                        services={services}
                         activeTenantId={activeTenantId}
                         auditEvents={auditEvents}
                         messages={broadcastMessages}
                         onSendMessage={handleSendMessage}
                         onUpdateTenantPqc={handleUpdateTenantPqc}
+                        onToggleTenantStatus={handleToggleTenantStatus}
+                        onDeleteTenant={handleDeleteTenant}
                         onSelectTenant={setActiveTenantId}
+                        onOpenTenantApis={(tenantId) => {
+                          setActiveTenantId(tenantId);
+                          setPrimarySection('apis');
+                          setApiCatalogMode(true);
+                        }}
+                        onOpenTenantDocs={(tenantId) => {
+                          setActiveTenantId(tenantId);
+                          setPrimarySection('developer_portal');
+                        }}
                         onAddTenant={handleAddTenant}
                       />
                     )}

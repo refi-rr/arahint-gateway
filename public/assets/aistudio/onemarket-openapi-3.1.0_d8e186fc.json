@@ -1,0 +1,60 @@
+{
+  "info": {
+    "description": "High-performance Full Rust backend with Hybrid PQC X25519+ML-KEM-768 and Google Identity Toolkit Firebase Auth",
+    "title": "Arahint Hub Market Intelligence API (Rust Axum)",
+    "version": "2.0.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/alerts/preferences": {
+      "get": {
+        "summary": "User Telegram & indicator alert preferences"
+      }
+    },
+    "/crypto/fear-greed": {
+      "get": {
+        "summary": "Crypto Fear & Greed Index"
+      }
+    },
+    "/crypto/futures/top-movers": {
+      "get": {
+        "summary": "Top 10 Futures SMC/ICT board"
+      }
+    },
+    "/crypto/markets": {
+      "get": {
+        "summary": "Multi-exchange live crypto spot aggregator"
+      }
+    },
+    "/crypto/onchain/radar": {
+      "get": {
+        "summary": "On-chain smart money accumulation radar"
+      }
+    },
+    "/danantara": {
+      "get": {
+        "summary": "Danantara sovereign wealth holdings"
+      }
+    },
+    "/health": {
+      "get": {
+        "summary": "Runtime health, memory, and PQC status"
+      }
+    },
+    "/market/quotes": {
+      "get": {
+        "summary": "Live IDX & US market quotes"
+      }
+    },
+    "/webhooks/crypto-signals": {
+      "get": {
+        "summary": "AI Crypto trading signals"
+      }
+    }
+  },
+  "servers": [
+    {
+      "url": "https://gateway.arahint.id/api/onemarket"
+    }
+  ]
+}

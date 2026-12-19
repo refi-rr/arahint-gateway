@@ -1,16 +1,21 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertCircle,
+  BookOpen,
   Building2,
   Clock,
+  Cloud,
   MessageSquare,
   Plus,
   Send,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import {
   AuditEventRecord,
   BroadcastMessage,
   EnvironmentId,
+  GatewayService,
   PqcProfile,
   Tenant,
   UserRole,
@@ -21,27 +26,41 @@ interface GlobalConsoleViewsProps {
   mode: 'audit' | 'messages' | 'settings';
   environment: EnvironmentId;
   role: UserRole;
+  storageMode?: 'postgres' | 'firestore';
+  redisConnected?: boolean;
   tenants: Tenant[];
+  services?: GatewayService[];
   activeTenantId: string;
   auditEvents: AuditEventRecord[];
   messages: BroadcastMessage[];
-  onSendMessage: (msg: Omit<BroadcastMessage, 'id' | 'sentAt'>) => void;
-  onUpdateTenantPqc: (tenantId: string, pqcProfile: PqcProfile) => void;
+  onSendMessage: (msg: Omit<BroadcastMessage, 'id' | 'sentAt'>) => Promise<void> | void;
+  onUpdateTenantPqc: (tenantId: string, pqcProfile: PqcProfile) => Promise<void> | void;
+  onToggleTenantStatus?: (tenantId: string) => Promise<void> | void;
+  onDeleteTenant?: (tenantId: string) => Promise<void> | void;
   onSelectTenant: (tenantId: string) => void;
-  onAddTenant: (tenant: Omit<Tenant, 'id' | 'ownerUid' | 'createdAtIso'>) => void;
+  onOpenTenantApis?: (tenantId: string) => void;
+  onOpenTenantDocs?: (tenantId: string) => void;
+  onAddTenant: (tenant: Omit<Tenant, 'id' | 'ownerUid' | 'createdAtIso'>) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export const GlobalConsoleViews: React.FC<GlobalConsoleViewsProps> = ({
   mode,
   environment,
   role,
+  storageMode = 'firestore',
+  redisConnected = false,
   tenants,
+  services = [],
   activeTenantId,
   auditEvents,
   messages,
   onSendMessage,
   onUpdateTenantPqc,
+  onToggleTenantStatus,
+  onDeleteTenant,
   onSelectTenant,
+  onOpenTenantApis,
+  onOpenTenantDocs,
   onAddTenant,
 }) => {
   const isAdmin = role === 'admin';
@@ -59,6 +78,8 @@ export const GlobalConsoleViews: React.FC<GlobalConsoleViewsProps> = ({
   const [newTenantPlan, setNewTenantPlan] = useState<Tenant['plan']>('enterprise');
   const [newTenantPqc, setNewTenantPqc] = useState<PqcProfile>('hybrid_x25519_mlkem768');
   const [newTenantRpm, setNewTenantRpm] = useState(1200);
+  const [savingTenant, setSavingTenant] = useState(false);
+  const [tenantFormError, setTenantFormError] = useState<string | null>(null);
 
   const filteredAudit = useMemo(() => {
     return auditEvents.filter((ev) => {
@@ -70,7 +91,7 @@ export const GlobalConsoleViews: React.FC<GlobalConsoleViewsProps> = ({
   const handleBroadcast = (e: React.FormEvent) => {
     e.preventDefault();
     if (!msgTitle.trim() || !msgBody.trim()) return;
-    onSendMessage({
+    void onSendMessage({
       title: msgTitle.trim(),
       channel: msgChannel,
       audience: msgAudience,
@@ -80,18 +101,35 @@ export const GlobalConsoleViews: React.FC<GlobalConsoleViewsProps> = ({
     setMsgBody('');
   };
 
-  const handleCreateTenant = (e: React.FormEvent) => {
+  const handleCreateTenant = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTenantName.trim()) return;
-    onAddTenant({
-      name: newTenantName.trim(),
-      slug: toSafeSlug(newTenantName, 'tenant'),
-      plan: newTenantPlan,
-      status: 'active',
-      pqcProfile: newTenantPqc,
-      rateLimitRpm: Math.max(10, Number(newTenantRpm) || 1200),
-    });
-    setNewTenantName('');
+    setTenantFormError(null);
+    if (!newTenantName.trim()) {
+      setTenantFormError('Tenant organization name is required.');
+      return;
+    }
+    const rpmVal = Number.isFinite(Number(newTenantRpm)) ? Math.max(10, Math.round(Number(newTenantRpm))) : 1200;
+    setSavingTenant(true);
+    try {
+      const result = await onAddTenant({
+        name: newTenantName.trim(),
+        slug: toSafeSlug(newTenantName, 'tenant'),
+        plan: newTenantPlan,
+        status: 'active',
+        pqcProfile: newTenantPqc,
+        rateLimitRpm: rpmVal,
+      });
+      if (result.ok) {
+        setNewTenantName('');
+      } else {
+        setTenantFormError(
+          result.error ||
+            `Failed to save tenant to ${storageMode === 'postgres' ? 'PostgreSQL' : 'Firestore'}.`
+        );
+      }
+    } finally {
+      setSavingTenant(false);
+    }
   };
 
   if (mode === 'audit') {
@@ -323,7 +361,9 @@ export const GlobalConsoleViews: React.FC<GlobalConsoleViewsProps> = ({
                 Organization &amp; Access Policy
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Role is enforced server-side from Firebase Authentication and Firestore security rules.
+                {storageMode === 'postgres'
+                  ? `Storage: PostgreSQL Single Source of Truth${redisConnected ? ' + Redis reload notify' : ''} (auto-synced to Rust gateway every 15s).`
+                  : 'Storage: Firestore fallback (connect DATABASE_URL in .env for PostgreSQL single source of truth).'}
               </p>
             </div>
           </div>
@@ -339,66 +379,148 @@ export const GlobalConsoleViews: React.FC<GlobalConsoleViewsProps> = ({
           </span>
         </div>
 
+        <div className="px-4 py-3 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+          <span>
+            <strong className="text-slate-900 dark:text-slate-100">All active tenants run simultaneously</strong> on the gateway under isolated prefixes (<code className="font-mono">/t/&lt;slug&gt;/*</code>). Selecting a tenant only filters what you inspect in the console.
+          </span>
+          <button
+            type="button"
+            onClick={() => onSelectTenant('all')}
+            className={`font-medium whitespace-nowrap ${
+              activeTenantId === 'all' || !activeTenantId
+                ? 'text-indigo-700 dark:text-indigo-400'
+                : 'text-slate-600 dark:text-slate-400 hover:underline'
+            }`}
+          >
+            {activeTenantId === 'all' || !activeTenantId ? 'Viewing All Tenants' : 'Show All Tenants'}
+          </button>
+        </div>
+
         <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-950/40">
                 <th className="py-3 px-4">Tenant Organization</th>
                 <th className="py-3 px-4">Prefix</th>
-                <th className="py-3 px-4">Quantum-Safe TLS Policy (FIPS 203/204)</th>
-                <th className="py-3 px-4 text-right">Scope</th>
+                <th className="py-3 px-4">Quantum-Safe TLS Policy</th>
+                <th className="py-3 px-4">Gateway Runtime</th>
+                <th className="py-3 px-4 text-right">Console Filter &amp; Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
               {tenants.length === 0 ? (
                 <tr>
-                  <td colSpan={4} className="py-10 px-4 text-center text-slate-500 dark:text-slate-400">
-                    No tenants registered yet.
+                  <td colSpan={5} className="py-10 px-4 text-center text-slate-500 dark:text-slate-400">
+                    No tenants registered yet. Provision your first organization below.
                   </td>
                 </tr>
               ) : (
-                tenants.map((t) => (
-                  <tr key={t.id}>
-                    <td className="py-3 px-4">
-                      <div className="font-medium text-slate-900 dark:text-slate-100">{t.name}</div>
-                      <div className="text-slate-500 dark:text-slate-400">
-                        {t.plan} · {t.rateLimitRpm.toLocaleString()} rpm cap
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 font-mono text-slate-600 dark:text-slate-400">
-                      /t/{t.slug}/*
-                    </td>
-                    <td className="py-3 px-4">
-                      <div className="inline-flex items-center gap-2">
-                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                        <select
-                          aria-label={`Quantum TLS profile for ${t.name}`}
-                          disabled={!isAdmin}
-                          value={t.pqcProfile}
-                          onChange={(e) => onUpdateTenantPqc(t.id, e.target.value as PqcProfile)}
-                          className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60 disabled:cursor-not-allowed"
-                        >
-                          <option value="hybrid_x25519_mlkem768">Hybrid X25519 + ML-KEM-768</option>
-                          <option value="strict_mlkem1024">Strict ML-KEM-1024 + ML-DSA-87</option>
-                          <option value="classical_fallback">TLS 1.3 Classical X25519</option>
-                        </select>
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      <button
-                        type="button"
-                        onClick={() => onSelectTenant(t.id)}
-                        className={`text-xs font-medium ${
-                          activeTenantId === t.id
-                            ? 'text-indigo-700 dark:text-indigo-400'
-                            : 'text-slate-600 dark:text-slate-400 hover:underline'
-                        }`}
-                      >
-                        {activeTenantId === t.id ? 'Active Scope' : 'Switch Scope'}
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                tenants.map((t) => {
+                  const apiCount = services.filter((s) => s.tenantId === t.id).length;
+                  const isFilteredHere = activeTenantId === t.id;
+                  return (
+                    <tr
+                      key={t.id}
+                      className={isFilteredHere ? 'bg-indigo-50/40 dark:bg-indigo-950/20' : ''}
+                    >
+                      <td className="py-3 px-4">
+                        <div className="font-medium text-slate-900 dark:text-slate-100">{t.name}</div>
+                        <div className="text-slate-500 dark:text-slate-400">
+                          {t.plan} · {apiCount} {apiCount === 1 ? 'API' : 'APIs'} · {t.rateLimitRpm.toLocaleString()} rpm cap
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 font-mono text-slate-600 dark:text-slate-400">
+                        /t/{t.slug}/*
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="inline-flex items-center gap-2">
+                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                          <select
+                            aria-label={`Quantum TLS profile for ${t.name}`}
+                            disabled={!isAdmin}
+                            value={t.pqcProfile}
+                            onChange={(e) => void onUpdateTenantPqc(t.id, e.target.value as PqcProfile)}
+                            className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60 disabled:cursor-not-allowed"
+                          >
+                            <option value="hybrid_x25519_mlkem768">Hybrid X25519 + ML-KEM-768</option>
+                            <option value="strict_mlkem1024">Strict ML-KEM-1024 + ML-DSA-87</option>
+                            <option value="classical_fallback">TLS 1.3 Classical X25519</option>
+                          </select>
+                        </div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="inline-flex items-center gap-2">
+                          <span
+                            className={`inline-flex items-center gap-1.5 font-medium ${
+                              t.status === 'active'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-amber-700 dark:text-amber-400'
+                            }`}
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                t.status === 'active' ? 'bg-emerald-500' : 'bg-amber-500'
+                              }`}
+                            />
+                            {t.status === 'active' ? 'Live' : 'Suspended'}
+                          </span>
+                          {isAdmin && onToggleTenantStatus && (
+                            <button
+                              type="button"
+                              onClick={() => void onToggleTenantStatus(t.id)}
+                              className="text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 underline"
+                            >
+                              {t.status === 'active' ? 'Suspend' : 'Activate'}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <div className="inline-flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (onOpenTenantApis) {
+                                onOpenTenantApis(t.id);
+                              } else {
+                                onSelectTenant(t.id);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-indigo-700 dark:text-indigo-400 hover:underline whitespace-nowrap"
+                          >
+                            <Cloud className="w-3.5 h-3.5" />
+                            View APIs
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (onOpenTenantDocs) {
+                                onOpenTenantDocs(t.id);
+                              } else {
+                                onSelectTenant(t.id);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:underline whitespace-nowrap"
+                          >
+                            <BookOpen className="w-3.5 h-3.5" />
+                            Docs
+                          </button>
+                          {isAdmin && onDeleteTenant && apiCount === 0 && (
+                            <button
+                              type="button"
+                              onClick={() => void onDeleteTenant(t.id)}
+                              aria-label={`Delete empty tenant ${t.name}`}
+                              title="Delete empty tenant"
+                              className="p-1 rounded text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -407,72 +529,84 @@ export const GlobalConsoleViews: React.FC<GlobalConsoleViewsProps> = ({
         {isAdmin && (
           <form
             onSubmit={handleCreateTenant}
-            className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end pt-3 border-t border-slate-200 dark:border-slate-800"
+            className="space-y-3 pt-3 border-t border-slate-200 dark:border-slate-800"
           >
-            <div className="md:col-span-4">
-              <label htmlFor="settings-tenant-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Provision New Tenant
-              </label>
-              <input
-                id="settings-tenant-name"
-                type="text"
-                value={newTenantName}
-                onChange={(e) => setNewTenantName(e.target.value)}
-                placeholder="e.g. Sentosa Digital Bank"
-                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-              />
-            </div>
-            <div className="md:col-span-2">
-              <label htmlFor="settings-tenant-plan" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Plan
-              </label>
-              <select
-                id="settings-tenant-plan"
-                value={newTenantPlan}
-                onChange={(e) => setNewTenantPlan(e.target.value as Tenant['plan'])}
-                className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+            {tenantFormError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 p-3 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300"
               >
-                <option value="starter">Starter</option>
-                <option value="growth">Growth</option>
-                <option value="enterprise">Enterprise</option>
-              </select>
-            </div>
-            <div className="md:col-span-3">
-              <label htmlFor="settings-tenant-pqc" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                PQC TLS Default
-              </label>
-              <select
-                id="settings-tenant-pqc"
-                value={newTenantPqc}
-                onChange={(e) => setNewTenantPqc(e.target.value as PqcProfile)}
-                className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-              >
-                <option value="hybrid_x25519_mlkem768">Hybrid ML-KEM-768</option>
-                <option value="strict_mlkem1024">Strict ML-KEM-1024</option>
-                <option value="classical_fallback">Classical X25519</option>
-              </select>
-            </div>
-            <div className="md:col-span-1">
-              <label htmlFor="settings-tenant-rpm" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                RPM
-              </label>
-              <input
-                id="settings-tenant-rpm"
-                type="number"
-                min={10}
-                value={newTenantRpm}
-                onChange={(e) => setNewTenantRpm(Number(e.target.value))}
-                className="w-full px-2 py-2 text-xs font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-              />
-            </div>
-            <div className="md:col-span-2">
-              <button
-                type="submit"
-                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Add Tenant
-              </button>
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{tenantFormError}</span>
+              </div>
+            )}
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+              <div className="md:col-span-4">
+                <label htmlFor="settings-tenant-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Provision New Tenant
+                </label>
+                <input
+                  id="settings-tenant-name"
+                  type="text"
+                  value={newTenantName}
+                  onChange={(e) => setNewTenantName(e.target.value)}
+                  placeholder="e.g. Arahint Mobile App"
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <label htmlFor="settings-tenant-plan" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Plan
+                </label>
+                <select
+                  id="settings-tenant-plan"
+                  value={newTenantPlan}
+                  onChange={(e) => setNewTenantPlan(e.target.value as Tenant['plan'])}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                >
+                  <option value="starter">Starter</option>
+                  <option value="growth">Growth</option>
+                  <option value="enterprise">Enterprise</option>
+                </select>
+              </div>
+              <div className="md:col-span-3">
+                <label htmlFor="settings-tenant-pqc" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  PQC TLS Default
+                </label>
+                <select
+                  id="settings-tenant-pqc"
+                  value={newTenantPqc}
+                  onChange={(e) => setNewTenantPqc(e.target.value as PqcProfile)}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                >
+                  <option value="hybrid_x25519_mlkem768">Hybrid ML-KEM-768</option>
+                  <option value="strict_mlkem1024">Strict ML-KEM-1024</option>
+                  <option value="classical_fallback">Classical X25519</option>
+                </select>
+              </div>
+              <div className="md:col-span-1">
+                <label htmlFor="settings-tenant-rpm" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  RPM
+                </label>
+                <input
+                  id="settings-tenant-rpm"
+                  type="number"
+                  min={10}
+                  value={newTenantRpm}
+                  onChange={(e) => setNewTenantRpm(Number(e.target.value))}
+                  className="w-full px-2 py-2 text-xs font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <button
+                  type="submit"
+                  disabled={savingTenant}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors disabled:opacity-50"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {savingTenant ? 'Saving...' : 'Add Tenant'}
+                </button>
+              </div>
             </div>
           </form>
         )}

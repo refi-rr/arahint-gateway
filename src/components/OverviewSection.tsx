@@ -9,7 +9,8 @@ interface OverviewSectionProps {
   activeTenantId: string;
   services: GatewayService[];
   onSelectTenant: (tenantId: string) => void;
-  onAddTenant: (tenant: Omit<Tenant, 'id' | 'ownerUid' | 'createdAtIso'>) => void;
+  onOpenTenantApis?: (tenantId: string) => void;
+  onAddTenant: (tenant: Omit<Tenant, 'id' | 'ownerUid' | 'createdAtIso'>) => Promise<{ ok: boolean; error?: string }>;
   onNavigate: (section: ActiveSection) => void;
 }
 
@@ -25,6 +26,7 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
   activeTenantId,
   services,
   onSelectTenant,
+  onOpenTenantApis,
   onAddTenant,
   onNavigate,
 }) => {
@@ -33,35 +35,52 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
   const [newPlan, setNewPlan] = useState<Tenant['plan']>('growth');
   const [newPqc, setNewPqc] = useState<PqcProfile>('hybrid_x25519_mlkem768');
   const [newRpm, setNewRpm] = useState(600);
+  const [savingTenant, setSavingTenant] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
   const isAdmin = role === 'admin';
-  const visibleServices = services;
+  const visibleServices =
+    activeTenantId && activeTenantId !== 'all'
+      ? services.filter((s) => s.tenantId === activeTenantId)
+      : services;
   const totalRoutes = visibleServices.reduce((sum, s) => sum + s.routes.length, 0);
   const pqcProtectedCount = visibleServices.filter(
     (s) =>
       s.pqcCipherSuite.toUpperCase().includes('ML-KEM') ||
       s.pqcCipherSuite.toUpperCase().includes('MLKEM')
   ).length;
-  const activeTenant = tenants.find((t) => t.id === activeTenantId) || tenants[0];
+  const activeFilterTenant =
+    activeTenantId && activeTenantId !== 'all'
+      ? tenants.find((t) => t.id === activeTenantId)
+      : undefined;
 
-  const handleCreateTenant = (e: React.FormEvent) => {
+  const handleCreateTenant = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) {
       setFormError('Tenant organization name is required.');
       return;
     }
     setFormError(null);
-    onAddTenant({
-      name: newName.trim(),
-      slug: toSafeSlug(newName, 'tenant'),
-      plan: newPlan,
-      status: 'active',
-      pqcProfile: newPqc,
-      rateLimitRpm: Math.max(10, Number(newRpm) || 600),
-    });
-    setNewName('');
-    setShowTenantForm(false);
+    setSavingTenant(true);
+    try {
+      const rpmVal = Number.isFinite(Number(newRpm)) ? Math.max(10, Math.round(Number(newRpm))) : 600;
+      const result = await onAddTenant({
+        name: newName.trim(),
+        slug: toSafeSlug(newName, 'tenant'),
+        plan: newPlan,
+        status: 'active',
+        pqcProfile: newPqc,
+        rateLimitRpm: rpmVal,
+      });
+      if (result.ok) {
+        setNewName('');
+        setShowTenantForm(false);
+      } else {
+        setFormError(result.error || 'Failed to save tenant to Firestore.');
+      }
+    } finally {
+      setSavingTenant(false);
+    }
   };
 
   return (
@@ -76,8 +95,8 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
             {tenants.length}
           </p>
           <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-            {tenants.filter((t) => t.status === 'active').length} active organizations
-            {activeTenant ? ` · Scope: ${activeTenant.slug}` : ''}
+            {tenants.filter((t) => t.status === 'active').length} live simultaneously
+            {activeFilterTenant ? ` · Filter: ${activeFilterTenant.slug}` : ' · Viewing all'}
           </p>
         </div>
 
@@ -220,9 +239,10 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
               </div>
               <button
                 type="submit"
-                className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-700 text-white hover:bg-blue-800 transition-colors whitespace-nowrap"
+                disabled={savingTenant}
+                className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-700 text-white hover:bg-blue-800 transition-colors whitespace-nowrap disabled:opacity-50"
               >
-                Create
+                {savingTenant ? 'Saving...' : 'Create'}
               </button>
             </div>
             {formError && (
@@ -292,16 +312,32 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
                         {tenant.rateLimitRpm.toLocaleString()} rpm
                       </td>
                       <td className="py-3.5 px-6 text-right">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onSelectTenant(tenant.id);
-                            onNavigate('developer_portal');
-                          }}
-                          className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
-                        >
-                          View Docs
-                        </button>
+                        <div className="inline-flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (onOpenTenantApis) {
+                                onOpenTenantApis(tenant.id);
+                              } else {
+                                onSelectTenant(tenant.id);
+                                onNavigate('apis');
+                              }
+                            }}
+                            className="text-xs font-medium text-indigo-700 dark:text-indigo-400 hover:underline whitespace-nowrap"
+                          >
+                            Manage APIs
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectTenant(tenant.id);
+                              onNavigate('developer_portal');
+                            }}
+                            className="text-xs font-medium text-slate-600 dark:text-slate-300 hover:underline whitespace-nowrap"
+                          >
+                            Docs
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
