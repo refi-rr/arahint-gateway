@@ -31,6 +31,35 @@ var VALID_CONVERTER = /* @__PURE__ */ new Set([
   "grpc_transcode",
   "envelope_wrap"
 ]);
+var VALID_RL_KEY = /* @__PURE__ */ new Set([
+  "jwt_sub_tenant",
+  "api_key",
+  "tenant_service",
+  "client_ip"
+]);
+var VALID_REDIS_FAIL = /* @__PURE__ */ new Set(["fail_open", "fail_closed"]);
+var VALID_OAS_MODE = /* @__PURE__ */ new Set(["off", "shadow", "enforce"]);
+var VALID_ATTEST_MODE = /* @__PURE__ */ new Set(["off", "shadow", "enforce"]);
+var UI_CONFIG_ALLOWED_KEYS = /* @__PURE__ */ new Set([
+  "plans",
+  "virtualHostMode",
+  "virtualHosts",
+  "entrypoints",
+  "subscriptionEntrypoints",
+  "deadLetter",
+  "responseTemplates",
+  "members",
+  "pathMappings",
+  "alerts",
+  "flowExecutionMode",
+  "apiResources",
+  "apiProperties",
+  "visibility",
+  "lifecycleState",
+  "shardingTags",
+  "policyFlow",
+  "canaryWeightPercent"
+]);
 function isValidUuid(value) {
   return typeof value === "string" && UUID_PATTERN.test(value.trim());
 }
@@ -103,6 +132,83 @@ function validateTenantInput(body) {
     data: { name, slug, plan, status, pqcProfile, rateLimitRpm }
   };
 }
+function clampInt(val, fallback, min, max) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+function sanitizeStringList(val, maxItems, maxLen) {
+  if (!Array.isArray(val)) return [];
+  return val.filter((item) => typeof item === "string").map((s) => s.trim()).filter((s) => s.length > 0 && s.length <= maxLen).slice(0, maxItems);
+}
+function sanitizeProductionPolicy(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return void 0;
+  }
+  const obj = raw;
+  const rlKey = typeof obj.rateLimitKeyStrategy === "string" ? obj.rateLimitKeyStrategy.trim() : "";
+  const redisFail = typeof obj.redisFailMode === "string" ? obj.redisFailMode.trim() : "";
+  const oasMode = typeof obj.oasValidationMode === "string" ? obj.oasValidationMode.trim() : "";
+  const attestMode = typeof obj.mobileAttestationMode === "string" ? obj.mobileAttestationMode.trim() : "";
+  return {
+    killSwitchEnabled: Boolean(obj.killSwitchEnabled),
+    killSwitchRetryAfterSec: clampInt(obj.killSwitchRetryAfterSec, 120, 5, 86400),
+    rateLimitKeyStrategy: VALID_RL_KEY.has(rlKey) ? rlKey : "jwt_sub_tenant",
+    redisFailMode: VALID_REDIS_FAIL.has(redisFail) ? redisFail : "fail_open",
+    maxBodyBytes: clampInt(obj.maxBodyBytes, 2097152, 1024, 52428800),
+    maxJsonDepth: clampInt(obj.maxJsonDepth, 16, 2, 64),
+    ipAllowlistCidrs: sanitizeStringList(obj.ipAllowlistCidrs, 64, 64),
+    ipDenylistCidrs: sanitizeStringList(obj.ipDenylistCidrs, 64, 64),
+    oasValidationMode: VALID_OAS_MODE.has(oasMode) ? oasMode : "shadow",
+    hmacSnapEnabled: Boolean(obj.hmacSnapEnabled),
+    hmacTimestampWindowSec: clampInt(obj.hmacTimestampWindowSec, 300, 30, 3600),
+    idempotencyRequired: Boolean(obj.idempotencyRequired),
+    piiScrubbingEnabled: obj.piiScrubbingEnabled === void 0 ? true : Boolean(obj.piiScrubbingEnabled),
+    responseCacheTtlSec: clampInt(obj.responseCacheTtlSec, 0, 0, 86400),
+    cbFailureThreshold: clampInt(obj.cbFailureThreshold, 5, 1, 100),
+    cbOpenSeconds: clampInt(obj.cbOpenSeconds, 30, 5, 3600),
+    connectTimeoutMs: clampInt(obj.connectTimeoutMs, 1500, 100, 6e4),
+    readTimeoutMs: clampInt(obj.readTimeoutMs, 8e3, 100, 12e4),
+    writeTimeoutMs: clampInt(obj.writeTimeoutMs, 5e3, 100, 12e4),
+    safeRetryMaxAttempts: clampInt(obj.safeRetryMaxAttempts, 2, 0, 5),
+    mobileAttestationMode: VALID_ATTEST_MODE.has(attestMode) ? attestMode : "off",
+    androidPackageNames: sanitizeStringList(obj.androidPackageNames, 24, 160),
+    androidCertSha256Digests: sanitizeStringList(obj.androidCertSha256Digests, 24, 128),
+    androidRequireStrongIntegrity: Boolean(obj.androidRequireStrongIntegrity),
+    iosTeamId: typeof obj.iosTeamId === "string" ? obj.iosTeamId.trim().slice(0, 32) : "",
+    iosBundleIds: sanitizeStringList(obj.iosBundleIds, 24, 160),
+    attestationNonceTtlSec: clampInt(obj.attestationNonceTtlSec, 180, 30, 900)
+  };
+}
+function sanitizeJsonArray(raw, maxItems, maxBytes) {
+  if (!Array.isArray(raw)) return void 0;
+  const sliced = raw.slice(0, maxItems);
+  try {
+    const serialized = JSON.stringify(sliced);
+    if (serialized.length > maxBytes) return void 0;
+    return JSON.parse(serialized);
+  } catch {
+    return void 0;
+  }
+}
+function sanitizeJsonObject(raw, maxBytes, allowedKeys) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  const src = raw;
+  const picked = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (allowedKeys && !allowedKeys.has(k)) continue;
+    if (v !== void 0) {
+      picked[k] = v;
+    }
+  }
+  try {
+    const serialized = JSON.stringify(picked);
+    if (serialized.length > maxBytes) return void 0;
+    return JSON.parse(serialized);
+  } catch {
+    return void 0;
+  }
+}
 function sanitizeServicePatch(body) {
   const patch = {};
   if (typeof body.name === "string" && body.name.trim()) {
@@ -152,6 +258,26 @@ function sanitizeServicePatch(body) {
   }
   if (typeof body.pqcCipherSuite === "string" && body.pqcCipherSuite.trim()) {
     patch.pqcCipherSuite = body.pqcCipherSuite.trim().slice(0, 64);
+  }
+  if (body.policyFlows !== void 0) {
+    const flows = sanitizeJsonArray(body.policyFlows, 30, 262144);
+    if (flows) patch.policyFlows = flows;
+  }
+  if (body.cors !== void 0) {
+    const cors = sanitizeJsonObject(body.cors, 16384);
+    if (cors) patch.cors = cors;
+  }
+  if (body.routes !== void 0) {
+    const routes = sanitizeJsonArray(body.routes, 120, 262144);
+    if (routes) patch.routes = routes;
+  }
+  if (body.uiConfig !== void 0) {
+    const uiConfig = sanitizeJsonObject(body.uiConfig, 262144, UI_CONFIG_ALLOWED_KEYS);
+    if (uiConfig) patch.uiConfig = uiConfig;
+  }
+  if (body.productionPolicy !== void 0) {
+    const policy = sanitizeProductionPolicy(body.productionPolicy);
+    if (policy) patch.productionPolicy = policy;
   }
   return patch;
 }
@@ -309,7 +435,8 @@ ALTER TABLE api_services
     ADD COLUMN IF NOT EXISTS rate_limit_burst INTEGER NOT NULL DEFAULT 60,
     ADD COLUMN IF NOT EXISTS pqc_cipher_suite TEXT NOT NULL DEFAULT 'TLSv1.3 / X25519MLKEM768 + ML-DSA-65',
     ADD COLUMN IF NOT EXISTS routes_json      JSONB NOT NULL DEFAULT '[]'::jsonb,
-    ADD COLUMN IF NOT EXISTS owner_uid        TEXT NOT NULL DEFAULT '';
+    ADD COLUMN IF NOT EXISTS owner_uid        TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS ui_config_json   JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE TABLE IF NOT EXISTS gateway_security_policies (
     service_id                  UUID PRIMARY KEY REFERENCES api_services(id) ON DELETE CASCADE,
@@ -410,9 +537,9 @@ async function ensureSchemaReady() {
          FROM information_schema.columns
          WHERE table_schema = 'public'
            AND table_name = 'api_services'
-           AND column_name IN ('description', 'rate_limit_burst', 'pqc_cipher_suite', 'routes_json', 'owner_uid')`
+           AND column_name IN ('description', 'rate_limit_burst', 'pqc_cipher_suite', 'routes_json', 'owner_uid', 'ui_config_json')`
       );
-      if (!existing.rows[0]?.missing && Number(colCheck.rows[0]?.cnt || "0") === 5) {
+      if (!existing.rows[0]?.missing && Number(colCheck.rows[0]?.cnt || "0") === 6) {
         pgSchemaReady = true;
         lastPgError = null;
         console.log("[aegisgate-cp] PostgreSQL schema already present (Single Source of Truth active)");
@@ -645,6 +772,71 @@ function mapTenantRow(r) {
     createdAtIso: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at || (/* @__PURE__ */ new Date()).toISOString())
   };
 }
+var SERVICE_SELECT_SQL = `
+  SELECT s.*, t.slug AS tenant_slug,
+         gp.service_id AS gp_service_id,
+         gp.kill_switch_enabled AS gp_kill_switch_enabled,
+         gp.kill_switch_retry_after_sec AS gp_kill_switch_retry_after_sec,
+         gp.rate_limit_key_strategy AS gp_rate_limit_key_strategy,
+         gp.redis_fail_mode AS gp_redis_fail_mode,
+         gp.max_body_bytes AS gp_max_body_bytes,
+         gp.max_json_depth AS gp_max_json_depth,
+         gp.ip_allowlist_cidrs AS gp_ip_allowlist_cidrs,
+         gp.ip_denylist_cidrs AS gp_ip_denylist_cidrs,
+         gp.oas_validation_mode AS gp_oas_validation_mode,
+         gp.hmac_snap_enabled AS gp_hmac_snap_enabled,
+         gp.hmac_timestamp_window_sec AS gp_hmac_timestamp_window_sec,
+         gp.idempotency_required AS gp_idempotency_required,
+         gp.pii_scrubbing_enabled AS gp_pii_scrubbing_enabled,
+         gp.response_cache_ttl_sec AS gp_response_cache_ttl_sec,
+         gp.cb_failure_threshold AS gp_cb_failure_threshold,
+         gp.cb_open_seconds AS gp_cb_open_seconds,
+         gp.connect_timeout_ms AS gp_connect_timeout_ms,
+         gp.read_timeout_ms AS gp_read_timeout_ms,
+         gp.write_timeout_ms AS gp_write_timeout_ms,
+         gp.safe_retry_max_attempts AS gp_safe_retry_max_attempts,
+         gp.mobile_attestation_mode AS gp_mobile_attestation_mode,
+         gp.android_package_names AS gp_android_package_names,
+         gp.android_cert_sha256_digests AS gp_android_cert_sha256_digests,
+         gp.android_require_strong_integrity AS gp_android_require_strong_integrity,
+         gp.ios_team_id AS gp_ios_team_id,
+         gp.ios_bundle_ids AS gp_ios_bundle_ids,
+         gp.attestation_nonce_ttl_sec AS gp_attestation_nonce_ttl_sec
+  FROM api_services s
+  INNER JOIN tenants t ON t.id = s.tenant_id
+  LEFT JOIN gateway_security_policies gp ON gp.service_id = s.id`;
+function mapProductionPolicyFromRow(r) {
+  if (!r.gp_service_id) return void 0;
+  return {
+    killSwitchEnabled: Boolean(r.gp_kill_switch_enabled),
+    killSwitchRetryAfterSec: Number(r.gp_kill_switch_retry_after_sec ?? 120),
+    rateLimitKeyStrategy: String(r.gp_rate_limit_key_strategy || "jwt_sub_tenant"),
+    redisFailMode: String(r.gp_redis_fail_mode || "fail_open"),
+    maxBodyBytes: Number(r.gp_max_body_bytes ?? 2097152),
+    maxJsonDepth: Number(r.gp_max_json_depth ?? 16),
+    ipAllowlistCidrs: Array.isArray(r.gp_ip_allowlist_cidrs) ? r.gp_ip_allowlist_cidrs.map(String) : [],
+    ipDenylistCidrs: Array.isArray(r.gp_ip_denylist_cidrs) ? r.gp_ip_denylist_cidrs.map(String) : [],
+    oasValidationMode: String(r.gp_oas_validation_mode || "shadow"),
+    hmacSnapEnabled: Boolean(r.gp_hmac_snap_enabled),
+    hmacTimestampWindowSec: Number(r.gp_hmac_timestamp_window_sec ?? 300),
+    idempotencyRequired: Boolean(r.gp_idempotency_required),
+    piiScrubbingEnabled: r.gp_pii_scrubbing_enabled === void 0 ? true : Boolean(r.gp_pii_scrubbing_enabled),
+    responseCacheTtlSec: Number(r.gp_response_cache_ttl_sec ?? 0),
+    cbFailureThreshold: Number(r.gp_cb_failure_threshold ?? 5),
+    cbOpenSeconds: Number(r.gp_cb_open_seconds ?? 30),
+    connectTimeoutMs: Number(r.gp_connect_timeout_ms ?? 1500),
+    readTimeoutMs: Number(r.gp_read_timeout_ms ?? 8e3),
+    writeTimeoutMs: Number(r.gp_write_timeout_ms ?? 5e3),
+    safeRetryMaxAttempts: Number(r.gp_safe_retry_max_attempts ?? 2),
+    mobileAttestationMode: String(r.gp_mobile_attestation_mode || "off"),
+    androidPackageNames: Array.isArray(r.gp_android_package_names) ? r.gp_android_package_names.map(String) : [],
+    androidCertSha256Digests: Array.isArray(r.gp_android_cert_sha256_digests) ? r.gp_android_cert_sha256_digests.map(String) : [],
+    androidRequireStrongIntegrity: Boolean(r.gp_android_require_strong_integrity),
+    iosTeamId: String(r.gp_ios_team_id || ""),
+    iosBundleIds: Array.isArray(r.gp_ios_bundle_ids) ? r.gp_ios_bundle_ids.map(String) : [],
+    attestationNonceTtlSec: Number(r.gp_attestation_nonce_ttl_sec ?? 180)
+  };
+}
 function mapServiceRow(r) {
   const tenantSlug = String(r.tenant_slug || "tenant");
   const serviceSlug = String(r.slug || "service");
@@ -655,6 +847,9 @@ function mapServiceRow(r) {
   const host = lastColon > 0 ? derivedPeer.slice(0, lastColon) : derivedPeer;
   const port = lastColon > 0 ? Number(derivedPeer.slice(lastColon + 1)) || 80 : 80;
   const routes = Array.isArray(r.routes_json) ? r.routes_json : [];
+  const corsRaw = r.cors_json && typeof r.cors_json === "object" && !Array.isArray(r.cors_json) ? r.cors_json : {};
+  const uiConfigRaw = r.ui_config_json && typeof r.ui_config_json === "object" && !Array.isArray(r.ui_config_json) ? r.ui_config_json : {};
+  const productionPolicy = mapProductionPolicyFromRow(r);
   return {
     id: String(r.id),
     tenantId: String(r.tenant_id),
@@ -675,6 +870,9 @@ function mapServiceRow(r) {
     oauthRequired: Boolean(r.oauth_required),
     pqcCipherSuite: String(r.pqc_cipher_suite || "TLSv1.3 / X25519MLKEM768 + ML-DSA-65"),
     policyFlows: Array.isArray(r.policy_flows_json) ? r.policy_flows_json : [],
+    ...Object.keys(corsRaw).length > 0 ? { cors: corsRaw } : {},
+    ...Object.keys(uiConfigRaw).length > 0 ? { uiConfig: uiConfigRaw } : {},
+    ...productionPolicy ? { productionPolicy } : {},
     upstreamNodes: [
       {
         id: `${String(r.id)}_node_1`,
@@ -729,9 +927,7 @@ async function startServer() {
       const [tenantsRes, servicesRes, oauthRes, auditRes, msgRes] = await Promise.all([
         pool.query("SELECT * FROM tenants ORDER BY created_at ASC LIMIT 100"),
         pool.query(
-          `SELECT s.*, t.slug AS tenant_slug
-           FROM api_services s
-           INNER JOIN tenants t ON t.id = s.tenant_id
+          `${SERVICE_SELECT_SQL}
            ORDER BY s.created_at DESC
            LIMIT 200`
         ),
@@ -1050,26 +1246,135 @@ async function startServer() {
     if (patch.meshMtlsEnabled !== void 0) {
       add("mesh_mtls_spiffe", patch.meshMtlsEnabled ? `spiffe://aegisgate.mesh/sa/${id}` : null);
     }
-    if (sets.length === 0) {
+    if (patch.policyFlows !== void 0) {
+      add("policy_flows_json", JSON.stringify(patch.policyFlows), "::jsonb");
+    }
+    if (patch.cors !== void 0) {
+      add("cors_json", JSON.stringify(patch.cors), "::jsonb");
+    }
+    if (patch.routes !== void 0) {
+      add("routes_json", JSON.stringify(patch.routes), "::jsonb");
+    }
+    if (patch.uiConfig !== void 0) {
+      add("ui_config_json", JSON.stringify(patch.uiConfig), "::jsonb");
+    }
+    if (sets.length === 0 && !patch.productionPolicy) {
       res.status(400).json({ error: "No valid service fields provided to update." });
       return;
     }
-    vals.push(id);
+    const client = await pgPool.connect();
     try {
-      const updateRes = await pgPool.query(
-        `UPDATE api_services s SET ${sets.join(", ")}, updated_at = NOW()
-         WHERE s.id = $${vals.length}
-         RETURNING s.*, (SELECT slug FROM tenants t WHERE t.id = s.tenant_id) AS tenant_slug`,
-        vals
-      );
-      if (updateRes.rowCount === 0) {
-        res.status(404).json({ error: "Service not found." });
-        return;
+      await client.query("BEGIN");
+      if (sets.length > 0) {
+        vals.push(id);
+        const updateRes = await client.query(
+          `UPDATE api_services s SET ${sets.join(", ")}, updated_at = NOW()
+           WHERE s.id = $${vals.length}
+           RETURNING s.id`,
+          vals
+        );
+        if (updateRes.rowCount === 0) {
+          await client.query("ROLLBACK");
+          res.status(404).json({ error: "Service not found." });
+          return;
+        }
+      } else {
+        const existsRes = await client.query("SELECT id FROM api_services WHERE id = $1", [id]);
+        if (existsRes.rowCount === 0) {
+          await client.query("ROLLBACK");
+          res.status(404).json({ error: "Service not found." });
+          return;
+        }
       }
+      if (patch.productionPolicy) {
+        const p = patch.productionPolicy;
+        await client.query(
+          `INSERT INTO gateway_security_policies (
+             service_id, kill_switch_enabled, kill_switch_retry_after_sec,
+             rate_limit_key_strategy, redis_fail_mode, max_body_bytes, max_json_depth,
+             ip_allowlist_cidrs, ip_denylist_cidrs, oas_validation_mode,
+             hmac_snap_enabled, hmac_timestamp_window_sec, idempotency_required,
+             pii_scrubbing_enabled, response_cache_ttl_sec,
+             cb_failure_threshold, cb_open_seconds,
+             connect_timeout_ms, read_timeout_ms, write_timeout_ms,
+             safe_retry_max_attempts, mobile_attestation_mode,
+             android_package_names, android_cert_sha256_digests, android_require_strong_integrity,
+             ios_team_id, ios_bundle_ids, attestation_nonce_ttl_sec, updated_at
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+             $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
+             $21, $22, $23, $24, $25, $26, $27, $28, NOW()
+           )
+           ON CONFLICT (service_id) DO UPDATE SET
+             kill_switch_enabled = EXCLUDED.kill_switch_enabled,
+             kill_switch_retry_after_sec = EXCLUDED.kill_switch_retry_after_sec,
+             rate_limit_key_strategy = EXCLUDED.rate_limit_key_strategy,
+             redis_fail_mode = EXCLUDED.redis_fail_mode,
+             max_body_bytes = EXCLUDED.max_body_bytes,
+             max_json_depth = EXCLUDED.max_json_depth,
+             ip_allowlist_cidrs = EXCLUDED.ip_allowlist_cidrs,
+             ip_denylist_cidrs = EXCLUDED.ip_denylist_cidrs,
+             oas_validation_mode = EXCLUDED.oas_validation_mode,
+             hmac_snap_enabled = EXCLUDED.hmac_snap_enabled,
+             hmac_timestamp_window_sec = EXCLUDED.hmac_timestamp_window_sec,
+             idempotency_required = EXCLUDED.idempotency_required,
+             pii_scrubbing_enabled = EXCLUDED.pii_scrubbing_enabled,
+             response_cache_ttl_sec = EXCLUDED.response_cache_ttl_sec,
+             cb_failure_threshold = EXCLUDED.cb_failure_threshold,
+             cb_open_seconds = EXCLUDED.cb_open_seconds,
+             connect_timeout_ms = EXCLUDED.connect_timeout_ms,
+             read_timeout_ms = EXCLUDED.read_timeout_ms,
+             write_timeout_ms = EXCLUDED.write_timeout_ms,
+             safe_retry_max_attempts = EXCLUDED.safe_retry_max_attempts,
+             mobile_attestation_mode = EXCLUDED.mobile_attestation_mode,
+             android_package_names = EXCLUDED.android_package_names,
+             android_cert_sha256_digests = EXCLUDED.android_cert_sha256_digests,
+             android_require_strong_integrity = EXCLUDED.android_require_strong_integrity,
+             ios_team_id = EXCLUDED.ios_team_id,
+             ios_bundle_ids = EXCLUDED.ios_bundle_ids,
+             attestation_nonce_ttl_sec = EXCLUDED.attestation_nonce_ttl_sec,
+             updated_at = NOW()`,
+          [
+            id,
+            p.killSwitchEnabled,
+            p.killSwitchRetryAfterSec,
+            p.rateLimitKeyStrategy,
+            p.redisFailMode,
+            p.maxBodyBytes,
+            p.maxJsonDepth,
+            p.ipAllowlistCidrs,
+            p.ipDenylistCidrs,
+            p.oasValidationMode,
+            p.hmacSnapEnabled,
+            p.hmacTimestampWindowSec,
+            p.idempotencyRequired,
+            p.piiScrubbingEnabled,
+            p.responseCacheTtlSec,
+            p.cbFailureThreshold,
+            p.cbOpenSeconds,
+            p.connectTimeoutMs,
+            p.readTimeoutMs,
+            p.writeTimeoutMs,
+            p.safeRetryMaxAttempts,
+            p.mobileAttestationMode,
+            p.androidPackageNames,
+            p.androidCertSha256Digests,
+            p.androidRequireStrongIntegrity,
+            p.iosTeamId,
+            p.iosBundleIds,
+            p.attestationNonceTtlSec
+          ]
+        );
+      }
+      const freshRes = await client.query(`${SERVICE_SELECT_SQL} WHERE s.id = $1`, [id]);
+      await client.query("COMMIT");
       await notifyGatewayConfigChanged("service_updated");
-      res.json(mapServiceRow(updateRes.rows[0]));
+      res.json(mapServiceRow(freshRes.rows[0]));
     } catch {
+      await client.query("ROLLBACK").catch(() => void 0);
       res.status(500).json({ error: "Failed to update service in PostgreSQL." });
+    } finally {
+      client.release();
     }
   });
   app.delete("/api/services/:id", requireAuth, requireAdmin, requirePostgres, async (req, res) => {
@@ -1224,8 +1529,18 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), "dist");
-    app.use(express.static(distDir, { index: "index.html" }));
+    app.use(
+      express.static(distDir, {
+        index: "index.html",
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith(".html")) {
+            res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+          }
+        }
+      })
+    );
     app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       res.sendFile(path.join(distDir, "index.html"));
     });
   }

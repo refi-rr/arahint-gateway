@@ -176,7 +176,7 @@ export function convertPayload(input: string, mode: ConverterMode): ConversionRe
   // envelope_wrap
   const wrapped = {
     meta: {
-      gateway: 'AegisGate-Pingora',
+      gateway: 'Arahint-Gateway-Pingora',
       pqcCipher: 'TLSv1.3/X25519MLKEM768',
       transformedAt: new Date().toISOString(),
     },
@@ -329,7 +329,7 @@ export function generateHostDockerComposeYaml(
   const safePrefix = infra.redisKeyPrefix.trim() || 'aegis:rl';
 
   return [
-    '# AegisGate — docker-compose.yml (FE Port 8130 & BE Port 8131 ONLY)',
+    '# Arahint Gateway — docker-compose.yml (FE Port 8130 & BE Port 8131 ONLY)',
     '# PostgreSQL and Redis remain on the host machine (excluded from compose).',
     '# Start with: docker compose pull && docker compose up -d',
     '',
@@ -439,7 +439,7 @@ export function generatePingoraYaml(
 ): string {
   const tenantMap = new Map(tenants.map((t) => [t.id, t]));
   const lines: string[] = [
-    '# Auto-generated AegisGate Gateway Configuration',
+    '# Auto-generated Arahint Gateway Configuration',
     '# Connects directly to existing Host PostgreSQL & Host Redis via environment variables',
     'storage:',
     '  postgresql:',

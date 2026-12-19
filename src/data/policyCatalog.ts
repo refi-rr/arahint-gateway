@@ -66,7 +66,7 @@ export const GRAVITEE_POLICY_CATALOG: PolicyPluginDefinition[] = [
           {
             operation: 'default',
             spec: {
-              gateway: 'AegisGate-Pingora',
+              gateway: 'Arahint-Gateway-Pingora',
               quantumSafe: true,
             },
           },

@@ -110,7 +110,7 @@ export const MANUAL_CANVAS_PRESETS: ManualCanvasPreset[] = [
                           currency: 'accountEvent.currency',
                         },
                       },
-                      { operation: 'default', spec: { normalizedBy: 'AegisGate-JOLT' } },
+                      { operation: 'default', spec: { normalizedBy: 'Arahint-Gateway-JOLT' } },
                     ],
                     null,
                     2

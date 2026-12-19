@@ -8,6 +8,7 @@ import {
   normalizePqcProfile,
   normalizeSlug,
   resolveServerRole,
+  sanitizeProductionPolicy,
   sanitizeServicePatch,
   stripOuterQuotes,
   validateTenantInput,
@@ -103,4 +104,68 @@ test('stripOuterQuotes cleans quoted env values and classifyPgError maps common 
   const ssl = classifyPgError({ message: 'The server does not support SSL connections' });
   assert.equal(ssl.code, 'SSL_ERROR');
 });
+
+test('sanitizeProductionPolicy validates enums, clamps numbers, and filters arrays', () => {
+  assert.equal(sanitizeProductionPolicy(null), undefined);
+  assert.equal(sanitizeProductionPolicy([]), undefined);
+
+  const policy = sanitizeProductionPolicy({
+    killSwitchEnabled: true,
+    killSwitchRetryAfterSec: 1,
+    rateLimitKeyStrategy: 'invalid_key',
+    redisFailMode: 'fail_closed',
+    maxBodyBytes: 999_999_999,
+    maxJsonDepth: 999,
+    ipAllowlistCidrs: ['10.0.0.0/8', '   ', 42],
+    oasValidationMode: 'enforce',
+    hmacSnapEnabled: true,
+    mobileAttestationMode: 'shadow',
+    androidPackageNames: ['id.arahint.app'],
+    androidRequireStrongIntegrity: true,
+    iosTeamId: 'AB12CD34EF',
+  });
+  assert.ok(policy);
+  assert.equal(policy.killSwitchEnabled, true);
+  assert.equal(policy.killSwitchRetryAfterSec, 5);
+  assert.equal(policy.rateLimitKeyStrategy, 'jwt_sub_tenant');
+  assert.equal(policy.redisFailMode, 'fail_closed');
+  assert.equal(policy.maxBodyBytes, 52_428_800);
+  assert.equal(policy.maxJsonDepth, 64);
+  assert.deepEqual(policy.ipAllowlistCidrs, ['10.0.0.0/8']);
+  assert.equal(policy.oasValidationMode, 'enforce');
+  assert.equal(policy.hmacSnapEnabled, true);
+  assert.equal(policy.piiScrubbingEnabled, true);
+  assert.equal(policy.mobileAttestationMode, 'shadow');
+  assert.deepEqual(policy.androidPackageNames, ['id.arahint.app']);
+  assert.equal(policy.iosTeamId, 'AB12CD34EF');
+});
+
+test('sanitizeServicePatch persists policyFlows, cors, routes, uiConfig allowlist, and productionPolicy', () => {
+  const patch = sanitizeServicePatch({
+    policyFlows: [{ id: 'flow_1', name: 'Default Flow', enabled: true }],
+    cors: { enabled: true, allowOrigins: ['https://api-management.arahint.id'] },
+    routes: [{ id: 'r1', method: 'GET', upstreamPath: '/health' }],
+    uiConfig: {
+      plans: [{ id: 'p1', name: 'API Key Plan' }],
+      visibility: 'PUBLIC',
+      __proto_forbidden__: 'should-be-dropped',
+      randomExtra: 123,
+    },
+    productionPolicy: {
+      idempotencyRequired: true,
+      oasValidationMode: 'enforce',
+    },
+  });
+  assert.equal(Array.isArray(patch.policyFlows), true);
+  assert.equal(patch.policyFlows?.length, 1);
+  assert.deepEqual(patch.cors, { enabled: true, allowOrigins: ['https://api-management.arahint.id'] });
+  assert.equal(patch.routes?.length, 1);
+  assert.deepEqual(patch.uiConfig, {
+    plans: [{ id: 'p1', name: 'API Key Plan' }],
+    visibility: 'PUBLIC',
+  });
+  assert.equal(patch.productionPolicy?.idempotencyRequired, true);
+  assert.equal(patch.productionPolicy?.oasValidationMode, 'enforce');
+});
+
 

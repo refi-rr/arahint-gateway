@@ -12,7 +12,8 @@ ALTER TABLE api_services
     ADD COLUMN IF NOT EXISTS rate_limit_burst INTEGER NOT NULL DEFAULT 60,
     ADD COLUMN IF NOT EXISTS pqc_cipher_suite TEXT NOT NULL DEFAULT 'TLSv1.3 / X25519MLKEM768 + ML-DSA-65',
     ADD COLUMN IF NOT EXISTS routes_json      JSONB NOT NULL DEFAULT '[]'::jsonb,
-    ADD COLUMN IF NOT EXISTS owner_uid        TEXT NOT NULL DEFAULT '';
+    ADD COLUMN IF NOT EXISTS owner_uid        TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS ui_config_json   JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 -- Tracks which password-authenticated Firebase Admin UIDs can mutate the Control Plane.
 -- First password-authenticated user initializes this table atomically when empty.

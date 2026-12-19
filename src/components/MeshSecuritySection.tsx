@@ -273,7 +273,7 @@ export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
                 {/* Pingora Gateway Node */}
                 <rect x="255" y="62" width="140" height="76" rx="8" fill="#0f172a" stroke="#1d4ed8" strokeWidth="1.5" />
                 <text x="325" y="91" textAnchor="middle" fontSize="11" fontWeight="600" fill="#ffffff">
-                  AegisGate Pingora
+                  Arahint Gateway Pingora
                 </text>
                 <text x="325" y="109" textAnchor="middle" fontSize="9.5" fill="#93c5fd">
                   {activeMeshSvc.meshMtlsEnabled ? 'SPIFFE mTLS Enforced' : 'Plain Upstream HTTP'}

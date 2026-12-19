@@ -106,7 +106,8 @@ ALTER TABLE api_services
     ADD COLUMN IF NOT EXISTS rate_limit_burst INTEGER NOT NULL DEFAULT 60,
     ADD COLUMN IF NOT EXISTS pqc_cipher_suite TEXT NOT NULL DEFAULT 'TLSv1.3 / X25519MLKEM768 + ML-DSA-65',
     ADD COLUMN IF NOT EXISTS routes_json      JSONB NOT NULL DEFAULT '[]'::jsonb,
-    ADD COLUMN IF NOT EXISTS owner_uid        TEXT NOT NULL DEFAULT '';
+    ADD COLUMN IF NOT EXISTS owner_uid        TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS ui_config_json   JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE TABLE IF NOT EXISTS gateway_security_policies (
     service_id                  UUID PRIMARY KEY REFERENCES api_services(id) ON DELETE CASCADE,
@@ -208,9 +209,9 @@ async function ensureSchemaReady(): Promise<boolean> {
          FROM information_schema.columns
          WHERE table_schema = 'public'
            AND table_name = 'api_services'
-           AND column_name IN ('description', 'rate_limit_burst', 'pqc_cipher_suite', 'routes_json', 'owner_uid')`
+           AND column_name IN ('description', 'rate_limit_burst', 'pqc_cipher_suite', 'routes_json', 'owner_uid', 'ui_config_json')`
       );
-      if (!existing.rows[0]?.missing && Number(colCheck.rows[0]?.cnt || '0') === 5) {
+      if (!existing.rows[0]?.missing && Number(colCheck.rows[0]?.cnt || '0') === 6) {
         pgSchemaReady = true;
         lastPgError = null;
         console.log('[aegisgate-cp] PostgreSQL schema already present (Single Source of Truth active)');
@@ -477,6 +478,73 @@ function mapTenantRow(r: Record<string, unknown>) {
   };
 }
 
+const SERVICE_SELECT_SQL = `
+  SELECT s.*, t.slug AS tenant_slug,
+         gp.service_id AS gp_service_id,
+         gp.kill_switch_enabled AS gp_kill_switch_enabled,
+         gp.kill_switch_retry_after_sec AS gp_kill_switch_retry_after_sec,
+         gp.rate_limit_key_strategy AS gp_rate_limit_key_strategy,
+         gp.redis_fail_mode AS gp_redis_fail_mode,
+         gp.max_body_bytes AS gp_max_body_bytes,
+         gp.max_json_depth AS gp_max_json_depth,
+         gp.ip_allowlist_cidrs AS gp_ip_allowlist_cidrs,
+         gp.ip_denylist_cidrs AS gp_ip_denylist_cidrs,
+         gp.oas_validation_mode AS gp_oas_validation_mode,
+         gp.hmac_snap_enabled AS gp_hmac_snap_enabled,
+         gp.hmac_timestamp_window_sec AS gp_hmac_timestamp_window_sec,
+         gp.idempotency_required AS gp_idempotency_required,
+         gp.pii_scrubbing_enabled AS gp_pii_scrubbing_enabled,
+         gp.response_cache_ttl_sec AS gp_response_cache_ttl_sec,
+         gp.cb_failure_threshold AS gp_cb_failure_threshold,
+         gp.cb_open_seconds AS gp_cb_open_seconds,
+         gp.connect_timeout_ms AS gp_connect_timeout_ms,
+         gp.read_timeout_ms AS gp_read_timeout_ms,
+         gp.write_timeout_ms AS gp_write_timeout_ms,
+         gp.safe_retry_max_attempts AS gp_safe_retry_max_attempts,
+         gp.mobile_attestation_mode AS gp_mobile_attestation_mode,
+         gp.android_package_names AS gp_android_package_names,
+         gp.android_cert_sha256_digests AS gp_android_cert_sha256_digests,
+         gp.android_require_strong_integrity AS gp_android_require_strong_integrity,
+         gp.ios_team_id AS gp_ios_team_id,
+         gp.ios_bundle_ids AS gp_ios_bundle_ids,
+         gp.attestation_nonce_ttl_sec AS gp_attestation_nonce_ttl_sec
+  FROM api_services s
+  INNER JOIN tenants t ON t.id = s.tenant_id
+  LEFT JOIN gateway_security_policies gp ON gp.service_id = s.id`;
+
+function mapProductionPolicyFromRow(r: Record<string, unknown>) {
+  if (!r.gp_service_id) return undefined;
+  return {
+    killSwitchEnabled: Boolean(r.gp_kill_switch_enabled),
+    killSwitchRetryAfterSec: Number(r.gp_kill_switch_retry_after_sec ?? 120),
+    rateLimitKeyStrategy: String(r.gp_rate_limit_key_strategy || 'jwt_sub_tenant'),
+    redisFailMode: String(r.gp_redis_fail_mode || 'fail_open'),
+    maxBodyBytes: Number(r.gp_max_body_bytes ?? 2_097_152),
+    maxJsonDepth: Number(r.gp_max_json_depth ?? 16),
+    ipAllowlistCidrs: Array.isArray(r.gp_ip_allowlist_cidrs) ? r.gp_ip_allowlist_cidrs.map(String) : [],
+    ipDenylistCidrs: Array.isArray(r.gp_ip_denylist_cidrs) ? r.gp_ip_denylist_cidrs.map(String) : [],
+    oasValidationMode: String(r.gp_oas_validation_mode || 'shadow'),
+    hmacSnapEnabled: Boolean(r.gp_hmac_snap_enabled),
+    hmacTimestampWindowSec: Number(r.gp_hmac_timestamp_window_sec ?? 300),
+    idempotencyRequired: Boolean(r.gp_idempotency_required),
+    piiScrubbingEnabled: r.gp_pii_scrubbing_enabled === undefined ? true : Boolean(r.gp_pii_scrubbing_enabled),
+    responseCacheTtlSec: Number(r.gp_response_cache_ttl_sec ?? 0),
+    cbFailureThreshold: Number(r.gp_cb_failure_threshold ?? 5),
+    cbOpenSeconds: Number(r.gp_cb_open_seconds ?? 30),
+    connectTimeoutMs: Number(r.gp_connect_timeout_ms ?? 1500),
+    readTimeoutMs: Number(r.gp_read_timeout_ms ?? 8000),
+    writeTimeoutMs: Number(r.gp_write_timeout_ms ?? 5000),
+    safeRetryMaxAttempts: Number(r.gp_safe_retry_max_attempts ?? 2),
+    mobileAttestationMode: String(r.gp_mobile_attestation_mode || 'off'),
+    androidPackageNames: Array.isArray(r.gp_android_package_names) ? r.gp_android_package_names.map(String) : [],
+    androidCertSha256Digests: Array.isArray(r.gp_android_cert_sha256_digests) ? r.gp_android_cert_sha256_digests.map(String) : [],
+    androidRequireStrongIntegrity: Boolean(r.gp_android_require_strong_integrity),
+    iosTeamId: String(r.gp_ios_team_id || ''),
+    iosBundleIds: Array.isArray(r.gp_ios_bundle_ids) ? r.gp_ios_bundle_ids.map(String) : [],
+    attestationNonceTtlSec: Number(r.gp_attestation_nonce_ttl_sec ?? 180),
+  };
+}
+
 function mapServiceRow(r: Record<string, unknown>) {
   const tenantSlug = String(r.tenant_slug || 'tenant');
   const serviceSlug = String(r.slug || 'service');
@@ -489,6 +557,15 @@ function mapServiceRow(r: Record<string, unknown>) {
   const host = lastColon > 0 ? derivedPeer.slice(0, lastColon) : derivedPeer;
   const port = lastColon > 0 ? Number(derivedPeer.slice(lastColon + 1)) || 80 : 80;
   const routes = Array.isArray(r.routes_json) ? r.routes_json : [];
+  const corsRaw =
+    r.cors_json && typeof r.cors_json === 'object' && !Array.isArray(r.cors_json)
+      ? (r.cors_json as Record<string, unknown>)
+      : {};
+  const uiConfigRaw =
+    r.ui_config_json && typeof r.ui_config_json === 'object' && !Array.isArray(r.ui_config_json)
+      ? (r.ui_config_json as Record<string, unknown>)
+      : {};
+  const productionPolicy = mapProductionPolicyFromRow(r);
 
   return {
     id: String(r.id),
@@ -510,6 +587,9 @@ function mapServiceRow(r: Record<string, unknown>) {
     oauthRequired: Boolean(r.oauth_required),
     pqcCipherSuite: String(r.pqc_cipher_suite || 'TLSv1.3 / X25519MLKEM768 + ML-DSA-65'),
     policyFlows: Array.isArray(r.policy_flows_json) ? r.policy_flows_json : [],
+    ...(Object.keys(corsRaw).length > 0 ? { cors: corsRaw } : {}),
+    ...(Object.keys(uiConfigRaw).length > 0 ? { uiConfig: uiConfigRaw } : {}),
+    ...(productionPolicy ? { productionPolicy } : {}),
     upstreamNodes: [
       {
         id: `${String(r.id)}_node_1`,
@@ -572,9 +652,7 @@ async function startServer() {
       const [tenantsRes, servicesRes, oauthRes, auditRes, msgRes] = await Promise.all([
         pool.query('SELECT * FROM tenants ORDER BY created_at ASC LIMIT 100'),
         pool.query(
-          `SELECT s.*, t.slug AS tenant_slug
-           FROM api_services s
-           INNER JOIN tenants t ON t.id = s.tenant_id
+          `${SERVICE_SELECT_SQL}
            ORDER BY s.created_at DESC
            LIMIT 200`
         ),
@@ -914,28 +992,140 @@ async function startServer() {
     if (patch.meshMtlsEnabled !== undefined) {
       add('mesh_mtls_spiffe', patch.meshMtlsEnabled ? `spiffe://aegisgate.mesh/sa/${id}` : null);
     }
+    if (patch.policyFlows !== undefined) {
+      add('policy_flows_json', JSON.stringify(patch.policyFlows), '::jsonb');
+    }
+    if (patch.cors !== undefined) {
+      add('cors_json', JSON.stringify(patch.cors), '::jsonb');
+    }
+    if (patch.routes !== undefined) {
+      add('routes_json', JSON.stringify(patch.routes), '::jsonb');
+    }
+    if (patch.uiConfig !== undefined) {
+      add('ui_config_json', JSON.stringify(patch.uiConfig), '::jsonb');
+    }
 
-    if (sets.length === 0) {
+    if (sets.length === 0 && !patch.productionPolicy) {
       res.status(400).json({ error: 'No valid service fields provided to update.' });
       return;
     }
-    vals.push(id);
 
+    const client = await pgPool!.connect();
     try {
-      const updateRes = await pgPool!.query(
-        `UPDATE api_services s SET ${sets.join(', ')}, updated_at = NOW()
-         WHERE s.id = $${vals.length}
-         RETURNING s.*, (SELECT slug FROM tenants t WHERE t.id = s.tenant_id) AS tenant_slug`,
-        vals
-      );
-      if (updateRes.rowCount === 0) {
-        res.status(404).json({ error: 'Service not found.' });
-        return;
+      await client.query('BEGIN');
+
+      if (sets.length > 0) {
+        vals.push(id);
+        const updateRes = await client.query(
+          `UPDATE api_services s SET ${sets.join(', ')}, updated_at = NOW()
+           WHERE s.id = $${vals.length}
+           RETURNING s.id`,
+          vals
+        );
+        if (updateRes.rowCount === 0) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'Service not found.' });
+          return;
+        }
+      } else {
+        const existsRes = await client.query('SELECT id FROM api_services WHERE id = $1', [id]);
+        if (existsRes.rowCount === 0) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'Service not found.' });
+          return;
+        }
       }
+
+      if (patch.productionPolicy) {
+        const p = patch.productionPolicy;
+        await client.query(
+          `INSERT INTO gateway_security_policies (
+             service_id, kill_switch_enabled, kill_switch_retry_after_sec,
+             rate_limit_key_strategy, redis_fail_mode, max_body_bytes, max_json_depth,
+             ip_allowlist_cidrs, ip_denylist_cidrs, oas_validation_mode,
+             hmac_snap_enabled, hmac_timestamp_window_sec, idempotency_required,
+             pii_scrubbing_enabled, response_cache_ttl_sec,
+             cb_failure_threshold, cb_open_seconds,
+             connect_timeout_ms, read_timeout_ms, write_timeout_ms,
+             safe_retry_max_attempts, mobile_attestation_mode,
+             android_package_names, android_cert_sha256_digests, android_require_strong_integrity,
+             ios_team_id, ios_bundle_ids, attestation_nonce_ttl_sec, updated_at
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+             $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
+             $21, $22, $23, $24, $25, $26, $27, $28, NOW()
+           )
+           ON CONFLICT (service_id) DO UPDATE SET
+             kill_switch_enabled = EXCLUDED.kill_switch_enabled,
+             kill_switch_retry_after_sec = EXCLUDED.kill_switch_retry_after_sec,
+             rate_limit_key_strategy = EXCLUDED.rate_limit_key_strategy,
+             redis_fail_mode = EXCLUDED.redis_fail_mode,
+             max_body_bytes = EXCLUDED.max_body_bytes,
+             max_json_depth = EXCLUDED.max_json_depth,
+             ip_allowlist_cidrs = EXCLUDED.ip_allowlist_cidrs,
+             ip_denylist_cidrs = EXCLUDED.ip_denylist_cidrs,
+             oas_validation_mode = EXCLUDED.oas_validation_mode,
+             hmac_snap_enabled = EXCLUDED.hmac_snap_enabled,
+             hmac_timestamp_window_sec = EXCLUDED.hmac_timestamp_window_sec,
+             idempotency_required = EXCLUDED.idempotency_required,
+             pii_scrubbing_enabled = EXCLUDED.pii_scrubbing_enabled,
+             response_cache_ttl_sec = EXCLUDED.response_cache_ttl_sec,
+             cb_failure_threshold = EXCLUDED.cb_failure_threshold,
+             cb_open_seconds = EXCLUDED.cb_open_seconds,
+             connect_timeout_ms = EXCLUDED.connect_timeout_ms,
+             read_timeout_ms = EXCLUDED.read_timeout_ms,
+             write_timeout_ms = EXCLUDED.write_timeout_ms,
+             safe_retry_max_attempts = EXCLUDED.safe_retry_max_attempts,
+             mobile_attestation_mode = EXCLUDED.mobile_attestation_mode,
+             android_package_names = EXCLUDED.android_package_names,
+             android_cert_sha256_digests = EXCLUDED.android_cert_sha256_digests,
+             android_require_strong_integrity = EXCLUDED.android_require_strong_integrity,
+             ios_team_id = EXCLUDED.ios_team_id,
+             ios_bundle_ids = EXCLUDED.ios_bundle_ids,
+             attestation_nonce_ttl_sec = EXCLUDED.attestation_nonce_ttl_sec,
+             updated_at = NOW()`,
+          [
+            id,
+            p.killSwitchEnabled,
+            p.killSwitchRetryAfterSec,
+            p.rateLimitKeyStrategy,
+            p.redisFailMode,
+            p.maxBodyBytes,
+            p.maxJsonDepth,
+            p.ipAllowlistCidrs,
+            p.ipDenylistCidrs,
+            p.oasValidationMode,
+            p.hmacSnapEnabled,
+            p.hmacTimestampWindowSec,
+            p.idempotencyRequired,
+            p.piiScrubbingEnabled,
+            p.responseCacheTtlSec,
+            p.cbFailureThreshold,
+            p.cbOpenSeconds,
+            p.connectTimeoutMs,
+            p.readTimeoutMs,
+            p.writeTimeoutMs,
+            p.safeRetryMaxAttempts,
+            p.mobileAttestationMode,
+            p.androidPackageNames,
+            p.androidCertSha256Digests,
+            p.androidRequireStrongIntegrity,
+            p.iosTeamId,
+            p.iosBundleIds,
+            p.attestationNonceTtlSec,
+          ]
+        );
+      }
+
+      const freshRes = await client.query(`${SERVICE_SELECT_SQL} WHERE s.id = $1`, [id]);
+      await client.query('COMMIT');
       await notifyGatewayConfigChanged('service_updated');
-      res.json(mapServiceRow(updateRes.rows[0]));
+      res.json(mapServiceRow(freshRes.rows[0]));
     } catch {
+      await client.query('ROLLBACK').catch(() => undefined);
       res.status(500).json({ error: 'Failed to update service in PostgreSQL.' });
+    } finally {
+      client.release();
     }
   });
 

@@ -154,11 +154,83 @@ const API_NAV_GROUPS: ApiNavGroup[] = [
   },
 ];
 
+const NAV_STORAGE_KEY = 'aegisgate_nav_state';
+const VALID_PRIMARY_SECTIONS = new Set<PrimarySection>([
+  'dashboard',
+  'apis',
+  'applications',
+  'gateways',
+  'audit',
+  'messages',
+  'settings',
+  'developer_portal',
+]);
+const VALID_API_SUB_SECTIONS = new Set<ApiSubSection>([
+  'design',
+  'portal_general',
+  'portal_plans',
+  'portal_docs',
+  'portal_access',
+  'proxy_general',
+  'proxy_backend',
+  'analytics_overview',
+  'analytics_logs',
+  'analytics_paths',
+  'analytics_alerts',
+  'audit_log',
+  'audit_history',
+  'audit_events',
+  'notifications',
+]);
+const VALID_ENVS = new Set<EnvironmentId>(['prod', 'staging', 'dev']);
+
+interface SavedNavState {
+  primarySection: PrimarySection;
+  apiCatalogMode: boolean;
+  apiSubSection: ApiSubSection;
+  selectedApiId: string;
+  environment: EnvironmentId;
+}
+
+function readSavedNavState(): SavedNavState {
+  const fallback: SavedNavState = {
+    primarySection: 'dashboard',
+    apiCatalogMode: false,
+    apiSubSection: 'design',
+    selectedApiId: '',
+    environment: 'prod',
+  };
+  try {
+    const raw = window.localStorage.getItem(NAV_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<SavedNavState>;
+    return {
+      primarySection:
+        parsed.primarySection && VALID_PRIMARY_SECTIONS.has(parsed.primarySection)
+          ? parsed.primarySection
+          : fallback.primarySection,
+      apiCatalogMode: Boolean(parsed.apiCatalogMode),
+      apiSubSection:
+        parsed.apiSubSection && VALID_API_SUB_SECTIONS.has(parsed.apiSubSection)
+          ? parsed.apiSubSection
+          : fallback.apiSubSection,
+      selectedApiId: typeof parsed.selectedApiId === 'string' ? parsed.selectedApiId : '',
+      environment:
+        parsed.environment && VALID_ENVS.has(parsed.environment)
+          ? parsed.environment
+          : fallback.environment,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
 function GatewayWorkspace() {
-  const [primarySection, setPrimarySection] = useState<PrimarySection>('dashboard');
-  const [apiCatalogMode, setApiCatalogMode] = useState(false);
-  const [apiSubSection, setApiSubSection] = useState<ApiSubSection>('design');
-  const [environment, setEnvironment] = useState<EnvironmentId>('prod');
+  const initialNav = useMemo(() => readSavedNavState(), []);
+  const [primarySection, setPrimarySection] = useState<PrimarySection>(initialNav.primarySection);
+  const [apiCatalogMode, setApiCatalogMode] = useState<boolean>(initialNav.apiCatalogMode);
+  const [apiSubSection, setApiSubSection] = useState<ApiSubSection>(initialNav.apiSubSection);
+  const [environment, setEnvironment] = useState<EnvironmentId>(initialNav.environment);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [darkMode, setDarkMode] = useState(false);
@@ -191,7 +263,7 @@ function GatewayWorkspace() {
     }
   });
   const [services, setServices] = useState<GatewayService[]>([]);
-  const [selectedApiId, setSelectedApiId] = useState<string>('');
+  const [selectedApiId, setSelectedApiId] = useState<string>(initialNav.selectedApiId);
   const [oauthClients, setOauthClients] = useState<OAuthClientRecord[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEventRecord[]>([]);
   const [gatewayLogs, setGatewayLogs] = useState<GatewayLogEntry[]>([]);
@@ -212,6 +284,23 @@ function GatewayWorkspace() {
       // ignore storage errors
     }
   }, [activeTenantId]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        NAV_STORAGE_KEY,
+        JSON.stringify({
+          primarySection,
+          apiCatalogMode,
+          apiSubSection,
+          selectedApiId,
+          environment,
+        })
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [primarySection, apiCatalogMode, apiSubSection, selectedApiId, environment]);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
@@ -397,41 +486,67 @@ function GatewayWorkspace() {
     auditSummary?: string
   ) => {
     if (!isAdmin || !firebaseUser) return;
-    let updatedTarget: GatewayService | undefined;
-    setServices((prev) =>
-      prev.map((s) => {
-        if (s.id !== apiId) return s;
-        const next = updater(s);
-        updatedTarget = next;
-        return next;
-      })
-    );
-    if (updatedTarget) {
-      const patch = {
-        name: updatedTarget.name,
-        version: updatedTarget.version,
-        description: updatedTarget.description,
-        contextPath: updatedTarget.contextPath,
-        status: updatedTarget.status,
-        upstreamBaseUrl: updatedTarget.upstreamBaseUrl,
-        loadBalancerAlgo: updatedTarget.loadBalancerAlgo,
-        rateLimitRpm: updatedTarget.rateLimitRpm,
-        rateLimitBurst: updatedTarget.rateLimitBurst,
-        converterMode: updatedTarget.converterMode,
-        meshMtlsEnabled: updatedTarget.meshMtlsEnabled,
-        oauthRequired: updatedTarget.oauthRequired,
-        pqcCipherSuite: updatedTarget.pqcCipherSuite,
+    const current = services.find((s) => s.id === apiId);
+    if (!current) return;
+    const updatedTarget = updater(current);
+    setServices((prev) => prev.map((s) => (s.id === apiId ? updatedTarget : s)));
+
+    const scalarPatch = {
+      name: updatedTarget.name,
+      version: updatedTarget.version,
+      description: updatedTarget.description,
+      contextPath: updatedTarget.contextPath,
+      status: updatedTarget.status,
+      upstreamBaseUrl: updatedTarget.upstreamBaseUrl,
+      loadBalancerAlgo: updatedTarget.loadBalancerAlgo,
+      rateLimitRpm: updatedTarget.rateLimitRpm,
+      rateLimitBurst: updatedTarget.rateLimitBurst,
+      converterMode: updatedTarget.converterMode,
+      meshMtlsEnabled: updatedTarget.meshMtlsEnabled,
+      oauthRequired: updatedTarget.oauthRequired,
+      pqcCipherSuite: updatedTarget.pqcCipherSuite,
+    };
+
+    if (storageMode === 'postgres') {
+      const fullPatch = {
+        ...scalarPatch,
+        policyFlows: updatedTarget.policyFlows,
+        cors: updatedTarget.cors,
+        routes: updatedTarget.routes,
+        ...(updatedTarget.productionPolicy
+          ? { productionPolicy: updatedTarget.productionPolicy }
+          : {}),
+        uiConfig: {
+          plans: updatedTarget.plans,
+          virtualHostMode: updatedTarget.virtualHostMode,
+          virtualHosts: updatedTarget.virtualHosts,
+          entrypoints: updatedTarget.entrypoints,
+          subscriptionEntrypoints: updatedTarget.subscriptionEntrypoints,
+          deadLetter: updatedTarget.deadLetter,
+          responseTemplates: updatedTarget.responseTemplates,
+          members: updatedTarget.members,
+          pathMappings: updatedTarget.pathMappings,
+          alerts: updatedTarget.alerts,
+          flowExecutionMode: updatedTarget.flowExecutionMode,
+          apiResources: updatedTarget.apiResources,
+          apiProperties: updatedTarget.apiProperties,
+          visibility: updatedTarget.visibility,
+          lifecycleState: updatedTarget.lifecycleState,
+          shardingTags: updatedTarget.shardingTags,
+          policyFlow: updatedTarget.policyFlow,
+          canaryWeightPercent: updatedTarget.canaryWeightPercent,
+        },
       };
-      if (storageMode === 'postgres') {
-        void pgUpdateService(firebaseUser, apiId, patch, tenants).catch((err) =>
-          flashError(extractControlPlaneError(err, `Failed to update "${updatedTarget?.name || 'API'}" in PostgreSQL`))
-        );
-      } else {
-        const { upstreamBaseUrl: _omitUrl, contextPath: _omitCtx, ...fsPatch } = patch;
-        void updateServicePolicyInFirestore(apiId, fsPatch).catch((err) =>
-          console.warn('Service update sync warning:', err)
-        );
-      }
+      void pgUpdateService(firebaseUser, apiId, fullPatch, tenants).catch((err) =>
+        flashError(
+          extractControlPlaneError(err, `Failed to update "${updatedTarget.name}" in PostgreSQL`)
+        )
+      );
+    } else {
+      const { upstreamBaseUrl: _omitUrl, contextPath: _omitCtx, ...fsPatch } = scalarPatch;
+      void updateServicePolicyInFirestore(apiId, fsPatch).catch((err) =>
+        console.warn('Service update sync warning:', err)
+      );
     }
     if (auditSummary) {
       const refApi = updatedTarget || services.find((s) => s.id === apiId);
@@ -884,7 +999,7 @@ function GatewayWorkspace() {
             <Shield className="w-5 h-5 text-white" />
           </div>
           <div>
-            <p className="text-sm font-semibold text-white">AegisGate Control Plane</p>
+            <p className="text-sm font-semibold text-white">Arahint Gateway Control Plane</p>
             <p className="text-xs text-slate-400">Verifying production authentication session...</p>
           </div>
         </div>
@@ -1196,7 +1311,7 @@ function GatewayWorkspace() {
               setApiCatalogMode(false);
               setApiSubSection('proxy_general');
             }}
-            aria-label="AegisGate Home"
+            aria-label="Arahint Gateway Home"
             className="flex items-center gap-2 font-bold text-base tracking-tight text-white shrink-0"
           >
             <span className="w-7 h-7 rounded-lg bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center font-mono text-sm text-white">

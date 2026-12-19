@@ -48,7 +48,7 @@ export const RequestFlowDiagram: React.FC<RequestFlowDiagramProps> = ({
   api,
   autoPlay = true,
   bannerTitle = 'Live OpenAPI Request Data Flow Simulation',
-  bannerSubtitle = 'Visualizing end-to-end request & response packet flow across AegisGate Rust Pingora, Host Redis, Policy Canvas, and your backend upstream.',
+  bannerSubtitle = 'Visualizing end-to-end request & response packet flow across Arahint Gateway Rust Pingora, Host Redis, Policy Canvas, and your backend upstream.',
   onClose,
 }) => {
   const [selectedRouteIdx, setSelectedRouteIdx] = useState(0);

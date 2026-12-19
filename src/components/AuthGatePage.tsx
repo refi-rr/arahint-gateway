@@ -114,7 +114,7 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({ onAuthComplete }) =>
     setSubmittingAdmin(true);
     try {
       await signInAdminWithEmailPassword(email, password);
-      onAuthComplete?.('Signed in to AegisGate Control Plane.');
+      onAuthComplete?.('Signed in to Arahint Gateway Control Plane.');
     } catch (err) {
       setErrorMessage(formatFirebaseAuthError(err));
     } finally {
@@ -149,7 +149,7 @@ export const AuthGatePage: React.FC<AuthGatePageProps> = ({ onAuthComplete }) =>
                 <Shield className="w-4 h-4 lg:w-5 lg:h-5 text-white" />
               </div>
               <div>
-                <div className="text-base font-semibold tracking-tight text-white">AegisGate</div>
+                <div className="text-base font-semibold tracking-tight text-white">Arahint Gateway</div>
                 <div className="text-xs text-slate-400">API Management Control Plane</div>
               </div>
             </div>

@@ -1,4 +1,14 @@
-import { ConverterMode, LoadBalancerAlgo, PqcProfile, Tenant } from '../types/gateway';
+import {
+  ConverterMode,
+  LoadBalancerAlgo,
+  MobileAttestationMode,
+  OasValidationMode,
+  PqcProfile,
+  ProductionBaselinePolicy,
+  RateLimitKeyStrategy,
+  RedisFailMode,
+  Tenant,
+} from '../types/gateway';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
@@ -22,6 +32,35 @@ const VALID_CONVERTER = new Set<ConverterMode>([
   'xml_to_json',
   'grpc_transcode',
   'envelope_wrap',
+]);
+const VALID_RL_KEY = new Set<RateLimitKeyStrategy>([
+  'jwt_sub_tenant',
+  'api_key',
+  'tenant_service',
+  'client_ip',
+]);
+const VALID_REDIS_FAIL = new Set<RedisFailMode>(['fail_open', 'fail_closed']);
+const VALID_OAS_MODE = new Set<OasValidationMode>(['off', 'shadow', 'enforce']);
+const VALID_ATTEST_MODE = new Set<MobileAttestationMode>(['off', 'shadow', 'enforce']);
+const UI_CONFIG_ALLOWED_KEYS = new Set<string>([
+  'plans',
+  'virtualHostMode',
+  'virtualHosts',
+  'entrypoints',
+  'subscriptionEntrypoints',
+  'deadLetter',
+  'responseTemplates',
+  'members',
+  'pathMappings',
+  'alerts',
+  'flowExecutionMode',
+  'apiResources',
+  'apiProperties',
+  'visibility',
+  'lifecycleState',
+  'shardingTags',
+  'policyFlow',
+  'canaryWeightPercent',
 ]);
 
 export function isValidUuid(value: unknown): value is string {
@@ -136,6 +175,105 @@ export function validateTenantInput(
   };
 }
 
+function clampInt(val: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function sanitizeStringList(val: unknown, maxItems: number, maxLen: number): string[] {
+  if (!Array.isArray(val)) return [];
+  return val
+    .filter((item): item is string => typeof item === 'string')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && s.length <= maxLen)
+    .slice(0, maxItems);
+}
+
+export function sanitizeProductionPolicy(raw: unknown): ProductionBaselinePolicy | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const rlKey = typeof obj.rateLimitKeyStrategy === 'string' ? obj.rateLimitKeyStrategy.trim() : '';
+  const redisFail = typeof obj.redisFailMode === 'string' ? obj.redisFailMode.trim() : '';
+  const oasMode = typeof obj.oasValidationMode === 'string' ? obj.oasValidationMode.trim() : '';
+  const attestMode = typeof obj.mobileAttestationMode === 'string' ? obj.mobileAttestationMode.trim() : '';
+
+  return {
+    killSwitchEnabled: Boolean(obj.killSwitchEnabled),
+    killSwitchRetryAfterSec: clampInt(obj.killSwitchRetryAfterSec, 120, 5, 86_400),
+    rateLimitKeyStrategy: VALID_RL_KEY.has(rlKey as RateLimitKeyStrategy)
+      ? (rlKey as RateLimitKeyStrategy)
+      : 'jwt_sub_tenant',
+    redisFailMode: VALID_REDIS_FAIL.has(redisFail as RedisFailMode)
+      ? (redisFail as RedisFailMode)
+      : 'fail_open',
+    maxBodyBytes: clampInt(obj.maxBodyBytes, 2_097_152, 1024, 52_428_800),
+    maxJsonDepth: clampInt(obj.maxJsonDepth, 16, 2, 64),
+    ipAllowlistCidrs: sanitizeStringList(obj.ipAllowlistCidrs, 64, 64),
+    ipDenylistCidrs: sanitizeStringList(obj.ipDenylistCidrs, 64, 64),
+    oasValidationMode: VALID_OAS_MODE.has(oasMode as OasValidationMode)
+      ? (oasMode as OasValidationMode)
+      : 'shadow',
+    hmacSnapEnabled: Boolean(obj.hmacSnapEnabled),
+    hmacTimestampWindowSec: clampInt(obj.hmacTimestampWindowSec, 300, 30, 3600),
+    idempotencyRequired: Boolean(obj.idempotencyRequired),
+    piiScrubbingEnabled: obj.piiScrubbingEnabled === undefined ? true : Boolean(obj.piiScrubbingEnabled),
+    responseCacheTtlSec: clampInt(obj.responseCacheTtlSec, 0, 0, 86_400),
+    cbFailureThreshold: clampInt(obj.cbFailureThreshold, 5, 1, 100),
+    cbOpenSeconds: clampInt(obj.cbOpenSeconds, 30, 5, 3600),
+    connectTimeoutMs: clampInt(obj.connectTimeoutMs, 1500, 100, 60_000),
+    readTimeoutMs: clampInt(obj.readTimeoutMs, 8000, 100, 120_000),
+    writeTimeoutMs: clampInt(obj.writeTimeoutMs, 5000, 100, 120_000),
+    safeRetryMaxAttempts: clampInt(obj.safeRetryMaxAttempts, 2, 0, 5),
+    mobileAttestationMode: VALID_ATTEST_MODE.has(attestMode as MobileAttestationMode)
+      ? (attestMode as MobileAttestationMode)
+      : 'off',
+    androidPackageNames: sanitizeStringList(obj.androidPackageNames, 24, 160),
+    androidCertSha256Digests: sanitizeStringList(obj.androidCertSha256Digests, 24, 128),
+    androidRequireStrongIntegrity: Boolean(obj.androidRequireStrongIntegrity),
+    iosTeamId: typeof obj.iosTeamId === 'string' ? obj.iosTeamId.trim().slice(0, 32) : '',
+    iosBundleIds: sanitizeStringList(obj.iosBundleIds, 24, 160),
+    attestationNonceTtlSec: clampInt(obj.attestationNonceTtlSec, 180, 30, 900),
+  };
+}
+
+function sanitizeJsonArray(raw: unknown, maxItems: number, maxBytes: number): unknown[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const sliced = raw.slice(0, maxItems);
+  try {
+    const serialized = JSON.stringify(sliced);
+    if (serialized.length > maxBytes) return undefined;
+    return JSON.parse(serialized) as unknown[];
+  } catch {
+    return undefined;
+  }
+}
+
+function sanitizeJsonObject(
+  raw: unknown,
+  maxBytes: number,
+  allowedKeys?: Set<string>
+): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const picked: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (allowedKeys && !allowedKeys.has(k)) continue;
+    if (v !== undefined) {
+      picked[k] = v;
+    }
+  }
+  try {
+    const serialized = JSON.stringify(picked);
+    if (serialized.length > maxBytes) return undefined;
+    return JSON.parse(serialized) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
+
 export interface SanitizedServicePatch {
   name?: string;
   version?: string;
@@ -151,6 +289,11 @@ export interface SanitizedServicePatch {
   meshMtlsEnabled?: boolean;
   oauthRequired?: boolean;
   pqcCipherSuite?: string;
+  policyFlows?: unknown[];
+  cors?: Record<string, unknown>;
+  routes?: unknown[];
+  uiConfig?: Record<string, unknown>;
+  productionPolicy?: ProductionBaselinePolicy;
 }
 
 export function sanitizeServicePatch(body: Record<string, unknown>): SanitizedServicePatch {
@@ -202,6 +345,26 @@ export function sanitizeServicePatch(body: Record<string, unknown>): SanitizedSe
   }
   if (typeof body.pqcCipherSuite === 'string' && body.pqcCipherSuite.trim()) {
     patch.pqcCipherSuite = body.pqcCipherSuite.trim().slice(0, 64);
+  }
+  if (body.policyFlows !== undefined) {
+    const flows = sanitizeJsonArray(body.policyFlows, 30, 262_144);
+    if (flows) patch.policyFlows = flows;
+  }
+  if (body.cors !== undefined) {
+    const cors = sanitizeJsonObject(body.cors, 16_384);
+    if (cors) patch.cors = cors;
+  }
+  if (body.routes !== undefined) {
+    const routes = sanitizeJsonArray(body.routes, 120, 262_144);
+    if (routes) patch.routes = routes;
+  }
+  if (body.uiConfig !== undefined) {
+    const uiConfig = sanitizeJsonObject(body.uiConfig, 262_144, UI_CONFIG_ALLOWED_KEYS);
+    if (uiConfig) patch.uiConfig = uiConfig;
+  }
+  if (body.productionPolicy !== undefined) {
+    const policy = sanitizeProductionPolicy(body.productionPolicy);
+    if (policy) patch.productionPolicy = policy;
   }
   return patch;
 }

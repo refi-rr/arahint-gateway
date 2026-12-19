@@ -103,7 +103,7 @@ export function generateIntegrationMarkdown(
   const infra = options.hostInfra || DEFAULT_HOST_INFRA_CONFIG;
 
   sections.push(
-    `# AegisGate Integration Guide — ${options.includeAllTenantApis ? `${tenant.name} (All APIs)` : service.name}`
+    `# Arahint Gateway Integration Guide — ${options.includeAllTenantApis ? `${tenant.name} (All APIs)` : service.name}`
   );
   sections.push('');
   sections.push(
@@ -134,7 +134,7 @@ export function generateIntegrationMarkdown(
     sections.push('');
     sections.push(`## API Service: ${api.name} (\`v${api.version}\`)`);
     sections.push('');
-    sections.push(api.description || 'Managed API service published through AegisGate.');
+    sections.push(api.description || 'Managed API service published through Arahint Gateway.');
     sections.push('');
     const p0 = resolveProductionPolicy(api);
     sections.push('### Connection Summary');
@@ -262,7 +262,7 @@ export function generateIntegrationMarkdown(
   sections.push('## Host PostgreSQL & Host Redis Integration (External Host — Excluded from Compose)');
   sections.push('');
   sections.push(
-    'AegisGate runs FE (`:8130`) and BE (`:8131`) via `docker-compose.yml` while connecting directly to your existing **Host PostgreSQL** and **Host Redis** services via environment variables:'
+    'Arahint Gateway runs FE (`:8130`) and BE (`:8131`) via `docker-compose.yml` while connecting directly to your existing **Host PostgreSQL** and **Host Redis** services via environment variables:'
   );
   sections.push(`- **PostgreSQL (Host)**: Stores tenants, API definitions, plans, SHA-256 API key hashes, and audit logs. Initialize once using \`gateway-rust/migrations/001_init_aegisgate.sql\`, \`002_p0_p1_production_baseline.sql\`, and \`003_mobile_app_attestation.sql\`.`);
   sections.push(`- **Redis (Host)**: Handles distributed per-minute rate-limit counters (\`${infra.redisKeyPrefix}:*\`), attestation nonces, and short-lived API key validation cache (\`aegis:apikey:*\`).`);

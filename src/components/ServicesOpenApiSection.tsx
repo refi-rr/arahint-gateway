@@ -311,7 +311,7 @@ export const ServicesOpenApiSection: React.FC<ServicesOpenApiSectionProps> = ({
                 Auto-Generate Policy Studio Canvas
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Upload backend <code className="font-mono">openapi.json</code> or edit a Manual JSON blueprint with Sample JSON presets — AegisGate auto-generates the visual Canvas so you can drag, configure, and test policies immediately.
+                Upload backend <code className="font-mono">openapi.json</code> or edit a Manual JSON blueprint with Sample JSON presets — Arahint Gateway auto-generates the visual Canvas so you can drag, configure, and test policies immediately.
               </p>
             </div>
 
@@ -508,7 +508,7 @@ export const ServicesOpenApiSection: React.FC<ServicesOpenApiSectionProps> = ({
                     Upload openapi.json to auto-generate Canvas
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-sm">
-                    AegisGate extracts OpenAPI paths, tags, and OAuth2 scopes into ready-to-edit Gravitee Policy Studio flows, Format Converters, and Developer Docs.
+                    Arahint Gateway extracts OpenAPI paths, tags, and OAuth2 scopes into ready-to-edit Gravitee Policy Studio flows, Format Converters, and Developer Docs.
                   </p>
                 </div>
               ) : !parsedResult.ok ? (

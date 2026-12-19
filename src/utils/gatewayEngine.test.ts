@@ -420,7 +420,7 @@ test('generateIntegrationMarkdown builds complete AI agent and backend integrati
   if (!manualRes.ok) return;
 
   const md = generateIntegrationMarkdown(manualRes.service, sampleTenant);
-  assert.match(md, /# AegisGate Integration Guide — BI-FAST Settlement Bridge/);
+  assert.match(md, /# Arahint Gateway Integration Guide — BI-FAST Settlement Bridge/);
   assert.match(md, /### Access Plans & Authentication/);
   assert.match(md, /X-Api-Key: <CLIENT_API_KEY>/);
   assert.match(md, /### Active Policy Pipeline & Format Conversions/);

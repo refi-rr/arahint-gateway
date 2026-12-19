@@ -53,6 +53,31 @@ interface RawServerService {
   oauthRequired: boolean;
   pqcCipherSuite: string;
   policyFlows?: GatewayService['policyFlows'];
+  cors?: GatewayService['cors'];
+  productionPolicy?: GatewayService['productionPolicy'];
+  uiConfig?: Partial<
+    Pick<
+      GatewayService,
+      | 'plans'
+      | 'virtualHostMode'
+      | 'virtualHosts'
+      | 'entrypoints'
+      | 'subscriptionEntrypoints'
+      | 'deadLetter'
+      | 'responseTemplates'
+      | 'members'
+      | 'pathMappings'
+      | 'alerts'
+      | 'flowExecutionMode'
+      | 'apiResources'
+      | 'apiProperties'
+      | 'visibility'
+      | 'lifecycleState'
+      | 'shardingTags'
+      | 'policyFlow'
+      | 'canaryWeightPercent'
+    >
+  >;
   upstreamNodes?: GatewayService['upstreamNodes'];
   routes?: GatewayService['routes'];
   createdAtIso: string;
@@ -93,8 +118,41 @@ export function hydrateServerService(raw: RawServerService, tenants: Tenant[]): 
           },
         ];
 
+  const ui = raw.uiConfig && typeof raw.uiConfig === 'object' ? raw.uiConfig : {};
+
   return {
     ...defaults,
+    ...(ui.virtualHostMode !== undefined ? { virtualHostMode: Boolean(ui.virtualHostMode) } : {}),
+    ...(Array.isArray(ui.virtualHosts) ? { virtualHosts: ui.virtualHosts } : {}),
+    ...(Array.isArray(ui.entrypoints) ? { entrypoints: ui.entrypoints } : {}),
+    ...(Array.isArray(ui.subscriptionEntrypoints)
+      ? { subscriptionEntrypoints: ui.subscriptionEntrypoints }
+      : {}),
+    ...(ui.deadLetter && typeof ui.deadLetter === 'object' ? { deadLetter: ui.deadLetter } : {}),
+    ...(Array.isArray(ui.responseTemplates) ? { responseTemplates: ui.responseTemplates } : {}),
+    ...(Array.isArray(ui.plans) && ui.plans.length > 0 ? { plans: ui.plans } : {}),
+    ...(Array.isArray(ui.members) ? { members: ui.members } : {}),
+    ...(Array.isArray(ui.pathMappings) ? { pathMappings: ui.pathMappings } : {}),
+    ...(Array.isArray(ui.alerts) ? { alerts: ui.alerts } : {}),
+    ...(ui.flowExecutionMode ? { flowExecutionMode: ui.flowExecutionMode } : {}),
+    ...(Array.isArray(ui.apiResources) ? { apiResources: ui.apiResources } : {}),
+    ...(Array.isArray(ui.apiProperties) ? { apiProperties: ui.apiProperties } : {}),
+    ...(ui.visibility === 'PUBLIC' || ui.visibility === 'PRIVATE'
+      ? { visibility: ui.visibility }
+      : {}),
+    ...(ui.lifecycleState === 'PUBLISHED' ||
+    ui.lifecycleState === 'UNPUBLISHED' ||
+    ui.lifecycleState === 'DEPRECATED'
+      ? { lifecycleState: ui.lifecycleState }
+      : {}),
+    ...(Array.isArray(ui.shardingTags) ? { shardingTags: ui.shardingTags } : {}),
+    ...(Array.isArray(ui.policyFlow) && ui.policyFlow.length > 0
+      ? { policyFlow: ui.policyFlow }
+      : {}),
+    ...(raw.cors && typeof raw.cors === 'object' ? { cors: { ...defaults.cors, ...raw.cors } } : {}),
+    ...(raw.productionPolicy && typeof raw.productionPolicy === 'object'
+      ? { productionPolicy: raw.productionPolicy }
+      : {}),
     id: raw.id,
     tenantId: raw.tenantId,
     ownerUid: raw.ownerUid || 'postgres',
@@ -112,7 +170,10 @@ export function hydrateServerService(raw: RawServerService, tenants: Tenant[]): 
     meshMtlsEnabled: Boolean(raw.meshMtlsEnabled),
     oauthRequired: Boolean(raw.oauthRequired),
     pqcCipherSuite: raw.pqcCipherSuite || 'TLSv1.3 / X25519MLKEM768 + ML-DSA-65',
-    canaryWeightPercent: 0,
+    canaryWeightPercent:
+      typeof ui.canaryWeightPercent === 'number' && Number.isFinite(ui.canaryWeightPercent)
+        ? ui.canaryWeightPercent
+        : 0,
     policyFlows,
     upstreamNodes,
     routes,
@@ -277,27 +338,35 @@ export async function pgUpsertService(
   return hydrateServerService(saved, tenants);
 }
 
+export type ServicePatchPayload = Partial<
+  Pick<
+    GatewayService,
+    | 'name'
+    | 'version'
+    | 'description'
+    | 'contextPath'
+    | 'status'
+    | 'upstreamBaseUrl'
+    | 'loadBalancerAlgo'
+    | 'rateLimitRpm'
+    | 'rateLimitBurst'
+    | 'converterMode'
+    | 'meshMtlsEnabled'
+    | 'oauthRequired'
+    | 'pqcCipherSuite'
+    | 'policyFlows'
+    | 'cors'
+    | 'routes'
+    | 'productionPolicy'
+  >
+> & {
+  uiConfig?: RawServerService['uiConfig'];
+};
+
 export async function pgUpdateService(
   user: User,
   serviceId: string,
-  patch: Partial<
-    Pick<
-      GatewayService,
-      | 'name'
-      | 'version'
-      | 'description'
-      | 'contextPath'
-      | 'status'
-      | 'upstreamBaseUrl'
-      | 'loadBalancerAlgo'
-      | 'rateLimitRpm'
-      | 'rateLimitBurst'
-      | 'converterMode'
-      | 'meshMtlsEnabled'
-      | 'oauthRequired'
-      | 'pqcCipherSuite'
-    >
-  >,
+  patch: ServicePatchPayload,
   tenants: Tenant[]
 ): Promise<GatewayService> {
   const updated = await apiRequest<RawServerService>(

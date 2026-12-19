@@ -90,7 +90,7 @@ export function createDefaultGraviteeApiFields(
           {
             error: 'RATE_LIMIT_EXCEEDED',
             message: 'Tenant sliding-window rate limit exceeded. Retry after window resets.',
-            gateway: 'AegisGate Pingora',
+            gateway: 'Arahint Gateway Pingora',
           },
           null,
           2
@@ -359,7 +359,7 @@ export function createDefaultGraviteeApiFields(
                   {
                     operation: 'default',
                     spec: {
-                      gateway: 'AegisGate-Pingora',
+                      gateway: 'Arahint-Gateway-Pingora',
                       quantumSafe: true,
                     },
                   },
