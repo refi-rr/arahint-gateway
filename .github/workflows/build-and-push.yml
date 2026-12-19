@@ -21,9 +21,9 @@ env:
   FE_IMAGE: aegisgate-fe:latest
   # Sesuaikan 4 path di bawah dengan struktur repositori arahint-gateway
   BE_CONTEXT: .
-  BE_DOCKERFILE: Dockerfile.gateway
+  BE_DOCKERFILE: docker/Dockerfile.gateway
   FE_CONTEXT: .
-  FE_DOCKERFILE: Dockerfile.fe
+  FE_DOCKERFILE: docker/Dockerfile.frontend
   FE_DOMAIN: https://api-management.arahint.id
   BE_DOMAIN: https://api-gateway.arahint.id
 
