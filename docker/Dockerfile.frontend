@@ -6,14 +6,55 @@ RUN if [ -f package-lock.json ]; then npm ci --legacy-peer-deps; else npm instal
 COPY . .
 RUN npm run build
 
-# Stage 2: Run unified Control Plane API + Static SPA as non-root node user on Port 8130
+# Stage 2: Install ONLY server runtime dependencies (excludes eslint/@cacheable/vite/build tooling)
+FROM node:22-bookworm-slim AS prod-deps
+WORKDIR /app
+COPY package.json ./
+RUN node -e ' \
+  const fs = require("fs"); \
+  const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")); \
+  const runtimeKeys = ["dotenv", "express", "firebase-admin", "ioredis", "pg"]; \
+  const deps = {}; \
+  for (const k of runtimeKeys) { \
+    if (!pkg.dependencies || !pkg.dependencies[k]) throw new Error("Missing runtime dep: " + k); \
+    deps[k] = pkg.dependencies[k]; \
+  } \
+  fs.writeFileSync("package.json", JSON.stringify({ name: "aegisgate-fe-runtime", private: true, type: "module", dependencies: deps }, null, 2)); \
+' \
+  && npm install --omit=dev --no-audit --no-fund \
+  && npm cache clean --force \
+  && node -e ' \
+    const fs = require("fs"), path = require("path"); \
+    function check(dir) { \
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) { \
+        const full = path.join(dir, e.name); \
+        if (e.isDirectory()) check(full); \
+        else if (e.name === "package.json") { \
+          const j = JSON.parse(fs.readFileSync(full, "utf8")); \
+          if (j.name === "tar") throw new Error("Unexpected tar package found: " + full); \
+        } \
+      } \
+    } \
+    check("node_modules"); \
+    console.log("Verified: zero tar packages in runtime node_modules"); \
+  '
+
+# Stage 3: Minimal non-root runtime image (npm/npx/corepack/yarn stripped to eliminate bundled node-tar CVEs)
 FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=8130
-COPY package.json bun.lock* package-lock.json* ./
-RUN if [ -f package-lock.json ]; then npm ci --omit=dev --legacy-peer-deps; else npm install --omit=dev --legacy-peer-deps; fi \
-  && npm cache clean --force
+RUN apt-get update \
+  && apt-get upgrade -y --no-install-recommends \
+  && rm -rf /var/lib/apt/lists/* \
+    /usr/local/lib/node_modules/npm \
+    /usr/local/bin/npm \
+    /usr/local/bin/npx \
+    /usr/local/lib/node_modules/corepack \
+    /usr/local/bin/corepack \
+    /opt/yarn*
+COPY --from=prod-deps --chown=node:node /app/package.json ./package.json
+COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules
 COPY --from=builder --chown=node:node /app/dist ./dist
 COPY --from=builder --chown=node:node /app/dist-server ./dist-server
 COPY --from=builder --chown=node:node /app/firebase-applet-config.json ./firebase-applet-config.json
