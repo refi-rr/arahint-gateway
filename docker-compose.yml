@@ -12,7 +12,7 @@ services:
       - "8131"
       - "8443"
     ports:
-      - "127.0.0.1:9090:9090" # Internal admin probes & Prometheus metrics (localhost only)
+      - "127.0.0.1:${AEGIS_ADMIN_HOST_PORT:-8132}:9090" # Internal admin probes & Prometheus metrics (localhost only; avoids RHEL :9090 conflict)
     volumes:
       - aegisgate-lkg:/var/lib/aegisgate
       # - ./gateway.yaml:/etc/aegisgate/gateway.yaml:ro,Z
