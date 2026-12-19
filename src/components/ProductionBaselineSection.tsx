@@ -9,11 +9,13 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sliders,
+  Smartphone,
   Trash2,
 } from 'lucide-react';
 import {
   GatewayService,
   MakerCheckerRevision,
+  MobileAttestationMode,
   OasValidationMode,
   ProductionBaselinePolicy,
   RateLimitKeyStrategy,
@@ -24,6 +26,8 @@ import {
   canApproveRevision,
   computePolicyDryRunDiff,
   computeSimpleChecksum,
+  evaluateMobileAttestation,
+  MobileAttestationInput,
   resolveProductionPolicy,
   scrubPiiText,
 } from '../utils/productionBaseline';
@@ -47,6 +51,16 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
   const [draft, setDraft] = useState<ProductionBaselinePolicy>(activePolicy);
   const [allowCidrsInput, setAllowCidrsInput] = useState(activePolicy.ipAllowlistCidrs.join(', '));
   const [denyCidrsInput, setDenyCidrsInput] = useState(activePolicy.ipDenylistCidrs.join(', '));
+  const [androidPkgsInput, setAndroidPkgsInput] = useState(activePolicy.androidPackageNames.join(', '));
+  const [androidCertsInput, setAndroidCertsInput] = useState(
+    activePolicy.androidCertSha256Digests.join(', ')
+  );
+  const [iosBundlesInput, setIosBundlesInput] = useState(activePolicy.iosBundleIds.join(', '));
+
+  // Interactive Mobile App Attestation Tester preset
+  const [attestPreset, setAttestPreset] = useState<
+    'android_ok' | 'android_tampered' | 'android_rooted' | 'ios_ok' | 'ios_replay'
+  >('android_ok');
 
   // Instant Token Revocation form
   const [revokeType, setRevokeType] = useState<'jti' | 'sub'>('jti');
@@ -67,8 +81,73 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
     setDraft(resolved);
     setAllowCidrsInput(resolved.ipAllowlistCidrs.join(', '));
     setDenyCidrsInput(resolved.ipDenylistCidrs.join(', '));
+    setAndroidPkgsInput(resolved.androidPackageNames.join(', '));
+    setAndroidCertsInput(resolved.androidCertSha256Digests.join(', '));
+    setIosBundlesInput(resolved.iosBundleIds.join(', '));
     setFeedback(null);
   }, [api.id, api.productionPolicy]);
+
+  const attestationTestResult = useMemo(() => {
+    const pkg = draft.androidPackageNames[0] || 'id.finpay.mobile';
+    const cert =
+      draft.androidCertSha256Digests[0] || 'A1:B2:C3:D4:E5:F6:77:88:99:00:AA:BB:CC:DD:EE:FF';
+    const bundle = draft.iosBundleIds[0] || 'id.finpay.mobile.ios';
+    const team = draft.iosTeamId || '9A8B7C6D5E';
+
+    const sampleMap: Record<typeof attestPreset, MobileAttestationInput> = {
+      android_ok: {
+        platform: 'android',
+        packageName: pkg,
+        appRecognitionVerdict: 'PLAY_RECOGNIZED',
+        certSha256Digest: cert,
+        deviceVerdicts: ['MEETS_BASIC_INTEGRITY', 'MEETS_DEVICE_INTEGRITY', 'MEETS_STRONG_INTEGRITY'],
+        nonceValid: true,
+      },
+      android_tampered: {
+        platform: 'android',
+        packageName: pkg,
+        appRecognitionVerdict: 'UNRECOGNIZED_VERSION',
+        certSha256Digest: 'FF:EE:DD:CC:BB:AA',
+        deviceVerdicts: ['MEETS_DEVICE_INTEGRITY'],
+        nonceValid: true,
+      },
+      android_rooted: {
+        platform: 'android',
+        packageName: pkg,
+        appRecognitionVerdict: 'PLAY_RECOGNIZED',
+        certSha256Digest: cert,
+        deviceVerdicts: ['MEETS_BASIC_INTEGRITY'],
+        nonceValid: true,
+      },
+      ios_ok: {
+        platform: 'ios',
+        teamId: team,
+        bundleId: bundle,
+        keyId: 'k_ios_9f82a4c71d2e',
+        assertionValid: true,
+        nonceValid: true,
+        previousCounter: 14,
+        currentCounter: 15,
+      },
+      ios_replay: {
+        platform: 'ios',
+        teamId: team,
+        bundleId: bundle,
+        keyId: 'k_ios_9f82a4c71d2e',
+        assertionValid: true,
+        nonceValid: true,
+        previousCounter: 15,
+        currentCounter: 15,
+      },
+    };
+
+    return evaluateMobileAttestation(
+      draft,
+      sampleMap[attestPreset],
+      `${api.contextPath}/v2/mobile`,
+      'tr_attest_sim_01'
+    );
+  }, [draft, attestPreset, api.contextPath]);
 
   const dryRunDiffs = useMemo(
     () => computePolicyDryRunDiff(activePolicy, draft),
@@ -614,6 +693,257 @@ export const ProductionBaselineSection: React.FC<ProductionBaselineSectionProps>
               >
                 {draft.piiScrubbingEnabled ? scrubPiiText(piiSample) : piiSample}
               </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Card E: Mobile App Attestation (Google Play Integrity API & Apple App Attest) */}
+        <div
+          data-testid="mobile-attestation-card"
+          className="rounded-xl border border-indigo-200/80 dark:border-indigo-900/60 bg-slate-50/70 dark:bg-slate-950/40 p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <span className="inline-flex items-center justify-center w-7 h-7 rounded-lg bg-indigo-600 text-white shrink-0 mt-0.5">
+                <Smartphone className="w-4 h-4" />
+              </span>
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Mobile App Attestation (Google Play Integrity &amp; Apple App Attest)
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                  Verifies that mobile requests come strictly from genuine Play Store / App Store binaries on untampered devices using single-use Host Redis nonces (<code className="font-mono">GET /_aegis/attestation/challenge</code>).
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor="p1-attest-mode" className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                Enforcement:
+              </label>
+              <select
+                id="p1-attest-mode"
+                data-testid="mobile-attestation-mode-select"
+                value={draft.mobileAttestationMode}
+                onChange={(e) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    mobileAttestationMode: e.target.value as MobileAttestationMode,
+                  }))
+                }
+                className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              >
+                <option value="off">Off (Disabled)</option>
+                <option value="shadow">Shadow (Log Violations Only)</option>
+                <option value="enforce">Enforce (Reject HTTP 403)</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Android Play Integrity Settings */}
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                  Android — Google Play Integrity API
+                </span>
+                <span className="text-[10px] font-mono text-slate-500">
+                  X-Play-Integrity-Token
+                </span>
+              </div>
+              <div>
+                <label htmlFor="p1-android-pkgs" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Allowed Package Names (comma-separated)
+                </label>
+                <input
+                  id="p1-android-pkgs"
+                  type="text"
+                  value={androidPkgsInput}
+                  onChange={(e) => {
+                    setAndroidPkgsInput(e.target.value);
+                    setDraft((prev) => ({
+                      ...prev,
+                      androidPackageNames: e.target.value
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                    }));
+                  }}
+                  placeholder="id.finpay.mobile, id.finpay.merchant"
+                  className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label htmlFor="p1-android-certs" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  APK Signing Certificate SHA-256 Digest(s)
+                </label>
+                <input
+                  id="p1-android-certs"
+                  type="text"
+                  value={androidCertsInput}
+                  onChange={(e) => {
+                    setAndroidCertsInput(e.target.value);
+                    setDraft((prev) => ({
+                      ...prev,
+                      androidCertSha256Digests: e.target.value
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                    }));
+                  }}
+                  className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <label className="flex items-center justify-between gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
+                <span>Require MEETS_STRONG_INTEGRITY (Block Rooted / Emulators)</span>
+                <input
+                  type="checkbox"
+                  checked={draft.androidRequireStrongIntegrity}
+                  onChange={(e) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      androidRequireStrongIntegrity: e.target.checked,
+                    }))
+                  }
+                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                />
+              </label>
+            </div>
+
+            {/* iOS Apple App Attest Settings */}
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-indigo-700 dark:text-indigo-400">
+                  iOS — Apple App Attest (DCAppAttestService)
+                </span>
+                <span className="text-[10px] font-mono text-slate-500">
+                  X-Apple-App-Attest-Assertion
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="p1-ios-team" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    Apple Team ID (10-char)
+                  </label>
+                  <input
+                    id="p1-ios-team"
+                    type="text"
+                    value={draft.iosTeamId}
+                    onChange={(e) =>
+                      setDraft((prev) => ({ ...prev, iosTeamId: e.target.value.trim() }))
+                    }
+                    placeholder="9A8B7C6D5E"
+                    className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="p1-nonce-ttl" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    Redis Nonce TTL (sec)
+                  </label>
+                  <input
+                    id="p1-nonce-ttl"
+                    type="number"
+                    min={30}
+                    max={600}
+                    value={draft.attestationNonceTtlSec}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        attestationNonceTtlSec: Math.max(30, Math.min(600, Number(e.target.value) || 180)),
+                      }))
+                    }
+                    className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="p1-ios-bundles" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Allowed iOS Bundle IDs (comma-separated)
+                </label>
+                <input
+                  id="p1-ios-bundles"
+                  type="text"
+                  value={iosBundlesInput}
+                  onChange={(e) => {
+                    setIosBundlesInput(e.target.value);
+                    setDraft((prev) => ({
+                      ...prev,
+                      iosBundleIds: e.target.value
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                    }));
+                  }}
+                  placeholder="id.finpay.mobile.ios"
+                  className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Verifies <code className="font-mono">SHA256(&lt;TeamID&gt;.&lt;BundleID&gt;)</code> RP ID hash and strictly increasing sign counter in Host Redis.
+              </p>
+            </div>
+          </div>
+
+          {/* Interactive Mobile Attestation Live Tester */}
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                Live Attestation Verifier Simulator
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { id: 'android_ok', label: 'Android Play Store OK' },
+                    { id: 'android_tampered', label: 'Tampered APK' },
+                    { id: 'android_rooted', label: 'Rooted Android' },
+                    { id: 'ios_ok', label: 'iOS App Attest OK' },
+                    { id: 'ios_replay', label: 'iOS Counter Replay' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    data-testid={`attest-sim-${item.id}`}
+                    onClick={() => setAttestPreset(item.id)}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
+                      attestPreset === item.id
+                        ? 'bg-indigo-600 border-indigo-600 text-white'
+                        : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div
+              data-testid="attest-sim-output"
+              className={`rounded-lg px-3.5 py-2.5 text-xs font-mono border ${
+                attestationTestResult.action === 'ALLOWED'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+                  : attestationTestResult.action === 'REJECT_403'
+                    ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-800 text-red-800 dark:text-red-300'
+                    : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300'
+              }`}
+            >
+              {attestationTestResult.action === 'ALLOWED' && (
+                <span>[200 PASS] {attestationTestResult.summary}</span>
+              )}
+              {attestationTestResult.action === 'BYPASSED' && (
+                <span>[BYPASSED] {attestationTestResult.reason} Switch Enforcement to &quot;Enforce&quot; or &quot;Shadow&quot; above to test blocking.</span>
+              )}
+              {attestationTestResult.action === 'SHADOW_LOGGED' && (
+                <span>[SHADOW AUDIT] {attestationTestResult.reason}</span>
+              )}
+              {attestationTestResult.action === 'REJECT_403' && (
+                <div className="space-y-1">
+                  <div className="font-semibold">[403 BLOCKED] {attestationTestResult.reason}</div>
+                  <pre className="text-[10px] opacity-90 whitespace-pre-wrap break-all">
+                    {JSON.stringify(attestationTestResult.problem, null, 2)}
+                  </pre>
+                </div>
+              )}
             </div>
           </div>
         </div>

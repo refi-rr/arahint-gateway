@@ -1,6 +1,6 @@
 # AegisGate — Quantum-Resistant Multi-Tenant Rust API Gateway
 
-**AegisGate** is a production-ready, multi-tenant API Gateway combining a high-performance **Rust Data Plane** (built on **Cloudflare Pingora**, **Hyper**, and **rustls-post-quantum**) with a **Gravitee-inspired Control Plane Dashboard** (React + TypeScript + Tailwind CSS on port `8300`), an interactive **Policy Studio Visual Canvas**, a **Developer Portal**, an **Animated Request Data Flow Simulator**, and an auto-generated **`.md` AI Agent Integration Guide**.
+**AegisGate** is a production-ready, multi-tenant API Gateway combining a high-performance **Rust Data Plane** (built on **Cloudflare Pingora**, **Hyper**, and **rustls-post-quantum** on port `8131`) with a **Gravitee-inspired Control Plane Dashboard** (React + TypeScript + Tailwind CSS on port `8130`), an interactive **Policy Studio Visual Canvas**, a **Developer Portal**, an **Animated Request Data Flow Simulator**, and an auto-generated **`.md` AI Agent Integration Guide**.
 
 ---
 
@@ -11,7 +11,7 @@
 - **Post-Quantum Cryptography (PQC)**: Hybrid **TLS 1.3 `X25519MLKEM768`** (NIST FIPS 203 ML-KEM + X25519) edge termination via `rustls-post-quantum`, plus **SPIFFE mTLS** for zero-trust service mesh upstreams.
 - **Lock-Free Config Hot-Reload (`ArcSwap`)**: Syncs routing tables, access plans, policies, and revoked tokens from **Host PostgreSQL** every 15 seconds with zero dropped connections.
 - **Autonomous Survival Mode**: Signs every valid config into a local **Last-Known-Good (LKG) HMAC-SHA256 snapshot** (`AEGIS_LKG_SNAPSHOT_PATH`). If PostgreSQL becomes temporarily unavailable, the gateway continues serving traffic uninterrupted.
-- **External Host PostgreSQL & Host Redis Integration**: Connects directly to your existing PostgreSQL and Redis instances on the host machine (no `docker-compose` stack required).
+- **External Host PostgreSQL & Host Redis Integration**: Connects directly to your existing PostgreSQL and Redis instances on the host machine (`docker-compose.yml` only runs FE `:8130` & BE `:8131`, without bundling database/Redis containers).
 
 ### 2. Phase P0 + P1 Production Baseline (Hardening, Resilience & Compliance)
 | Capability | Implementation |
@@ -20,6 +20,7 @@
 | **JWT JWKS Cache & Instant Revocation** | Verifies RS256/ES256/HS256 tokens using cached JWKS keys (`AEGIS_JWKS_URL`) and checks revoked `jti`/`sub` entries in real time. |
 | **Signed Internal Identity Headers** | Strips client-spoofed `X-Internal-*` headers and injects HMAC-signed `X-Internal-Tenant`, `X-Internal-Subject`, and `X-Internal-Sig` for backends. |
 | **BI SNAP / B2B HMAC-SHA512** | Optional timestamp-windowed HMAC-SHA512 signature verification (`X-SIGNATURE`, `X-TIMESTAMP`) with replay protection. |
+| **Mobile App Attestation (Android & iOS)** | Verifies **Google Play Integrity API** (`PLAY_RECOGNIZED`, APK SHA-256 cert, `MEETS_STRONG_INTEGRITY`) and **Apple App Attest** (`TeamID.BundleID` RP hash, monotonic counter) with single-use Host Redis nonces (`GET /_aegis/attestation/challenge`). |
 | **UU PDP PII Log Scrubbing** | Automatically redacts `Authorization` tokens, API keys, Indonesian **NIK (16 digits)**, **NPWP**, credit card PANs, and phone numbers in logs. |
 | **NAT-Safe Rate Limiting (Host Redis)** | Atomic Lua sliding-window counters keyed by `jwt_sub + tenant`, `api_key`, or `tenant_service` (never penalizing shared office/campus NAT IPs). |
 | **Redis Outage Fail-Open / Fail-Closed** | Configurable per API: `fail_open` falls back to local in-memory quota; `fail_closed` returns strict `503` RFC 9457 Problem Details for payment/core APIs. |
@@ -27,7 +28,7 @@
 | **RFC 9457 Problem Details** | Standardized `application/problem+json` error envelopes with `trace_id`, `instance`, and zero stack-trace leakage. |
 | **Day-2 Ops Governance** | Emergency **Kill-Switch**, **Dry-Run Diff**, **Maker-Checker (Four-Eyes)** approval workflow, and **1-Click Rollback (`N-1`)**. |
 
-### 3. Control Plane Dashboard & Developer Portal (`src/`, Port `8300`)
+### 3. Control Plane Dashboard & Developer Portal (`src/`, Port `8130`)
 - **Admin & Tenant Role Views**: Supports Google SSO and Email/Password authentication with role-based multi-tenant isolation.
 - **OpenAPI 3.x / Swagger 2.0 Auto-Mapper & Manual JSON Presets**: Upload an `openapi.json` file (or customize a Sample JSON blueprint) to auto-register routes, plans, and Policy Studio flows.
 - **Animated Request Data Flow Diagram**: Automatically launches right after a valid `openapi.json` import (and available anytime inside Policy Studio) to visualize live request/response packets moving through PQC TLS, Auth, Host Redis Rate Limit, Format Converter, Load Balancer, and Backend Upstream — including interactive `200 OK`, `401 Auth Denied`, and `429 Rate Limit` simulations.
@@ -41,18 +42,20 @@
 ```text
 .
 ├── .env.example                                  # Environment variable template (no real secrets)
+├── docker-compose.yml                            # FE (:8130) & BE (:8131) containers only (Host PG/Redis external)
 ├── .github/workflows/build-and-push.yml          # GitHub Actions CI/CD (builds Rust & FE containers on runner)
 ├── docker/
-│   ├── Dockerfile.gateway                        # Multi-stage Rust Pingora production image
-│   ├── Dockerfile.frontend                       # Multi-stage Vite + Nginx dashboard image (port 8300)
-│   └── nginx.fe.conf                             # Nginx SPA routing & security headers for port 8300
+│   ├── Dockerfile.gateway                        # Multi-stage Rust Pingora production image (BE port 8131)
+│   ├── Dockerfile.frontend                       # Multi-stage Vite + Nginx dashboard image (FE port 8130)
+│   └── nginx.fe.conf                             # Nginx SPA routing & security headers for port 8130
 ├── gateway-rust/
 │   ├── Cargo.toml                                # Pingora, Hyper, rustls-post-quantum, sqlx, redis, prometheus
 │   ├── migrations/
 │   │   ├── 001_init_aegisgate.sql                # Base multi-tenant schema (tenants, services, plans, oauth, audit)
-│   │   └── 002_p0_p1_production_baseline.sql     # Phase P0 + P1 policies, revisions, revoked_tokens, snapshots
+│   │   ├── 002_p0_p1_production_baseline.sql     # Phase P0 + P1 policies, revisions, revoked_tokens, snapshots
+│   │   └── 003_mobile_app_attestation.sql        # Google Play Integrity & Apple App Attest policy columns
 │   └── src/
-│       ├── main.rs                               # Pingora server (:8080/:8443), :9090 admin/metrics, ArcSwap hot-reload
+│       ├── main.rs                               # Pingora server (:8131/:8443), :9090 admin/metrics, ArcSwap hot-reload
 │       ├── proxy.rs                              # Request/response filter pipeline, rate limit, LB, mTLS, converters
 │       ├── security.rs                           # Path guard, JWKS JWT, BI SNAP HMAC, UU PDP PII scrubber, RFC 9457
 │       ├── resilience.rs                         # Circuit breaker, safe retry guard, LKG HMAC snapshot survival
@@ -73,7 +76,7 @@ npm run dev
 ```
 
 - Development preview runs on `http://localhost:3000`.
-- Production Frontend container serves on **port `8300`**.
+- Production Frontend container serves on **port `8130`** (Control Plane Dashboard & Developer Portal), and the Rust API Gateway (BE) serves client API traffic on **port `8131`** (plus optional PQC TLS on `8443`).
 
 ### Running Tests, Typecheck & Lint
 
@@ -90,15 +93,16 @@ npm run build
 
 ---
 
-## Production Deployment (Existing Host PostgreSQL & Host Redis — No `docker-compose`)
+## Production Deployment (`docker-compose.yml` for FE & BE Only — Existing Host PostgreSQL & Host Redis)
 
-AegisGate is engineered to run as **separate Frontend and Rust Gateway Docker containers** connecting directly to your **existing Host PostgreSQL and Host Redis** services. Rust is compiled exclusively inside **GitHub Actions Runners** — never on your production server.
+AegisGate uses `docker-compose.yml` strictly to run the **Frontend (`:8130`)** and **Rust API Gateway (`:8131`)** containers while connecting directly to your **existing Host PostgreSQL and Host Redis** services (no PostgreSQL or Redis containers in compose). Rust is compiled exclusively inside **GitHub Actions Runners** — never on your production server.
 
 ### Step 1: Apply SQL Migrations to Your Host PostgreSQL
 
 ```bash
 psql "postgres://<DB_USER>:<DB_PASSWORD>@127.0.0.1:5432/aegisgate" -f gateway-rust/migrations/001_init_aegisgate.sql
 psql "postgres://<DB_USER>:<DB_PASSWORD>@127.0.0.1:5432/aegisgate" -f gateway-rust/migrations/002_p0_p1_production_baseline.sql
+psql "postgres://<DB_USER>:<DB_PASSWORD>@127.0.0.1:5432/aegisgate" -f gateway-rust/migrations/003_mobile_app_attestation.sql
 ```
 
 ### Step 2: Prepare Host Firewall & Bind Checklist (Linux)
@@ -135,33 +139,24 @@ AEGIS_JWKS_URL="https://idp.yourdomain.com/.well-known/jwks.json"
 AEGIS_JWT_ISSUER="https://idp.yourdomain.com"
 AEGIS_JWT_AUDIENCE="aegisgate-apis"
 AEGIS_HMAC_SNAP_SECRET="<B2B_HMAC_SECRET>"
+AEGIS_PLAY_INTEGRITY_ACCESS_TOKEN="<GOOGLE_PLAY_INTEGRITY_OAUTH_TOKEN>"
 RUST_LOG="info"
 ```
 
-### Step 4: Run Standalone Containers (No `docker-compose`)
+### Step 4: Start FE (`8130`) & BE (`8131`) via `docker-compose.yml`
 
-Pull the images built by GitHub Actions from GHCR (`ghcr.io/<org>/aegisgate-gateway` and `ghcr.io/<org>/aegisgate-frontend`):
+Copy `.env.example` to `.env` (or pass `AEGIS_ENV_FILE=/etc/aegisgate/gateway.env`), set your GHCR image paths (`AEGIS_BE_IMAGE`, `AEGIS_FE_IMAGE`), and start both containers:
 
 ```bash
-# 1. Start Rust API Gateway Data Plane (HTTP :8080, PQC TLS :8443, Internal Admin :9090 bound to localhost only)
-docker run -d \
-  --name aegisgate-gateway \
-  --restart unless-stopped \
-  --add-host=host.docker.internal:host-gateway \
-  --env-file /etc/aegisgate/gateway.env \
-  -v /var/lib/aegisgate:/var/lib/aegisgate \
-  -p 8080:8080 \
-  -p 8443:8443 \
-  -p 127.0.0.1:9090:9090 \
-  ghcr.io/<your-org>/aegisgate-gateway:latest
-
-# 2. Start Control Plane Dashboard & Developer Portal (Port 8300)
-docker run -d \
-  --name aegisgate-frontend \
-  --restart unless-stopped \
-  -p 8300:8300 \
-  ghcr.io/<your-org>/aegisgate-frontend:latest
+cp .env.example .env
+# Edit .env with your Host PostgreSQL, Host Redis, and security secrets
+docker compose pull
+docker compose up -d
 ```
+
+- **BE (Rust API Gateway — port `8131`, optional PQC TLS `8443`)**: Entry point for all runtime API traffic (Web FE, Mobile Android/iOS, Partner Open API).
+- **FE (Control Plane Dashboard & Developer Portal — port `8130`)**: Admin, Tenant, and Developer console for OpenAPI import, Policy Studio, docs, and API key/OAuth2 management.
+- **Host PostgreSQL & Host Redis**: Remain on the host machine and are accessed from `aegisgate-gateway` via `extra_hosts: ["host.docker.internal:host-gateway"]`.
 
 ---
 

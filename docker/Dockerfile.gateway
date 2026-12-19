@@ -17,6 +17,6 @@ RUN cargo build --release --bin aegisgate-proxy
 FROM gcr.io/distroless/cc-debian12:nonroot
 WORKDIR /etc/aegisgate
 COPY --from=builder /app/target/release/aegisgate-proxy /usr/local/bin/aegisgate-proxy
-EXPOSE 8080 8443 9090
+EXPOSE 8131 8443 9090
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/aegisgate-proxy"]

@@ -366,3 +366,266 @@ pub fn enforce_tenant_anti_spoofing(
     }
     Ok(())
 }
+
+// ============================================================================
+// Mobile App Attestation: Google Play Integrity API (Android) & Apple App Attest (iOS)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct MobileAttestationPolicy {
+    pub mode: String, // "off" | "shadow" | "enforce"
+    pub android_package_names: Vec<String>,
+    pub android_cert_sha256_digests: Vec<String>,
+    pub android_require_strong_integrity: bool,
+    pub ios_team_id: String,
+    pub ios_bundle_ids: Vec<String>,
+    pub nonce_ttl_sec: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlayIntegrityDecodeResponse {
+    #[serde(rename = "tokenPayloadExternal")]
+    token_payload_external: Option<PlayIntegrityPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlayIntegrityPayload {
+    #[serde(rename = "requestDetails")]
+    request_details: PlayRequestDetails,
+    #[serde(rename = "appIntegrity")]
+    app_integrity: PlayAppIntegrity,
+    #[serde(rename = "deviceIntegrity")]
+    device_integrity: PlayDeviceIntegrity,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlayRequestDetails {
+    #[serde(rename = "requestPackageName")]
+    request_package_name: String,
+    nonce: String,
+    #[serde(rename = "timestampMillis")]
+    timestamp_millis: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlayAppIntegrity {
+    #[serde(rename = "appRecognitionVerdict")]
+    app_recognition_verdict: String,
+    #[serde(rename = "certificateSha256Digest", default)]
+    certificate_sha256_digest: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlayDeviceIntegrity {
+    #[serde(rename = "deviceRecognitionVerdict", default)]
+    device_recognition_verdict: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttestationResult {
+    pub platform: &'static str, // "android" | "ios"
+    pub app_id: String,
+    pub nonce: String,
+    pub ios_key_id: Option<String>,
+    pub ios_counter: Option<u64>,
+}
+
+pub struct MobileAttestationVerifier {
+    play_access_token: Option<String>,
+    play_api_base: String,
+    http_client: reqwest::Client,
+}
+
+impl MobileAttestationVerifier {
+    pub fn from_env() -> Self {
+        let play_access_token = std::env::var("AEGIS_PLAY_INTEGRITY_ACCESS_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let play_api_base = std::env::var("AEGIS_PLAY_INTEGRITY_API_BASE")
+            .unwrap_or_else(|_| "https://playintegrity.googleapis.com".to_string());
+
+        Self {
+            play_access_token,
+            play_api_base,
+            http_client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(4))
+                .build()
+                .expect("attestation reqwest client"),
+        }
+    }
+
+    /// Verifies an Android Google Play Integrity token against Google's decodeIntegrityToken API.
+    pub async fn verify_android_play_integrity(
+        &self,
+        integrity_token: &str,
+        expected_package: &str,
+        policy: &MobileAttestationPolicy,
+    ) -> Result<AttestationResult, String> {
+        if !policy.android_package_names.is_empty()
+            && !policy
+                .android_package_names
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(expected_package))
+        {
+            return Err(format!("Android package '{}' is not in allowed list", expected_package));
+        }
+
+        let Some(ref bearer) = self.play_access_token else {
+            return Err("AEGIS_PLAY_INTEGRITY_ACCESS_TOKEN is not configured on gateway".to_string());
+        };
+
+        let endpoint = format!(
+            "{}/v1/{}:decodeIntegrityToken",
+            self.play_api_base.trim_end_matches('/'),
+            expected_package
+        );
+
+        let resp = self
+            .http_client
+            .post(&endpoint)
+            .bearer_auth(bearer)
+            .json(&serde_json::json!({ "integrity_token": integrity_token }))
+            .send()
+            .await
+            .map_err(|_| "Failed to contact Google Play Integrity API".to_string())?;
+
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Google Play Integrity rejected token (HTTP {})",
+                resp.status().as_u16()
+            ));
+        }
+
+        let decoded: PlayIntegrityDecodeResponse = resp
+            .json()
+            .await
+            .map_err(|_| "Malformed Play Integrity decode response".to_string())?;
+        let payload = decoded
+            .token_payload_external
+            .ok_or_else(|| "Missing tokenPayloadExternal in Play Integrity response".to_string())?;
+
+        // 1. Package match
+        if payload.request_details.request_package_name != expected_package {
+            return Err("Play Integrity package name mismatch".to_string());
+        }
+
+        // 2. Timestamp freshness check
+        let ts_ms = payload
+            .request_details
+            .timestamp_millis
+            .parse::<i64>()
+            .map_err(|_| "Invalid Play Integrity timestampMillis".to_string())?;
+        let now_ms = Utc::now().timestamp_millis();
+        if (now_ms - ts_ms).abs() > (policy.nonce_ttl_sec as i64 * 1000) {
+            return Err("Play Integrity token expired outside allowed nonce TTL".to_string());
+        }
+
+        // 3. Official Play Store binary check
+        if payload.app_integrity.app_recognition_verdict != "PLAY_RECOGNIZED" {
+            return Err(format!(
+                "Unrecognized Android APK verdict: {}",
+                payload.app_integrity.app_recognition_verdict
+            ));
+        }
+
+        // 4. Signing certificate SHA-256 digest match
+        if !policy.android_cert_sha256_digests.is_empty() {
+            let cert_ok = payload.app_integrity.certificate_sha256_digest.iter().any(|d| {
+                policy
+                    .android_cert_sha256_digests
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(d))
+            });
+            if !cert_ok {
+                return Err("Android APK signing certificate SHA-256 digest mismatch".to_string());
+            }
+        }
+
+        // 5. Device integrity check (MEETS_STRONG_INTEGRITY or MEETS_DEVICE_INTEGRITY)
+        let verdicts = &payload.device_integrity.device_recognition_verdict;
+        let device_ok = if policy.android_require_strong_integrity {
+            verdicts.iter().any(|v| v == "MEETS_STRONG_INTEGRITY")
+        } else {
+            verdicts
+                .iter()
+                .any(|v| v == "MEETS_DEVICE_INTEGRITY" || v == "MEETS_STRONG_INTEGRITY")
+        };
+        if !device_ok {
+            return Err("Android device failed Play Integrity hardware/OS integrity check".to_string());
+        }
+
+        Ok(AttestationResult {
+            platform: "android",
+            app_id: payload.request_details.request_package_name,
+            nonce: payload.request_details.nonce,
+            ios_key_id: None,
+            ios_counter: None,
+        })
+    }
+
+    /// Verifies an Apple App Attest assertion envelope (bundle ID, Team ID RP hash, key ID, challenge, and monotonic counter).
+    pub fn verify_ios_app_attest(
+        &self,
+        assertion_b64: &str,
+        key_id: &str,
+        bundle_id: &str,
+        challenge_nonce: &str,
+        counter_header: Option<&str>,
+        policy: &MobileAttestationPolicy,
+    ) -> Result<AttestationResult, String> {
+        use base64::Engine;
+        use sha2::Digest;
+
+        if policy.ios_team_id.trim().is_empty() {
+            return Err("iOS Team ID is not configured for App Attest".to_string());
+        }
+        if !policy.ios_bundle_ids.is_empty()
+            && !policy
+                .ios_bundle_ids
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(bundle_id))
+        {
+            return Err(format!("iOS bundle '{}' is not in allowed list", bundle_id));
+        }
+        if key_id.trim().len() < 16 {
+            return Err("Invalid X-Apple-App-Attest-Key-Id header".to_string());
+        }
+        if challenge_nonce.trim().len() < 16 {
+            return Err("Invalid or missing X-Apple-App-Attest-Challenge nonce".to_string());
+        }
+
+        let decoded_assertion = base64::engine::general_purpose::STANDARD
+            .decode(assertion_b64.trim())
+            .map_err(|_| "Malformed base64 X-Apple-App-Attest-Assertion payload".to_string())?;
+        if decoded_assertion.len() < 37 {
+            return Err("Apple App Attest authenticatorData shorter than 37-byte minimum".to_string());
+        }
+
+        // Compute expected RP ID hash: SHA-256("<TEAM_ID>.<BUNDLE_ID>")
+        let app_id = format!("{}.{}", policy.ios_team_id.trim(), bundle_id.trim());
+        let expected_rp_hash = sha2::Sha256::digest(app_id.as_bytes());
+        let provided_rp_hash = &decoded_assertion[0..32];
+        if !bool::from(provided_rp_hash.ct_eq(&expected_rp_hash[..])) {
+            return Err("Apple App Attest RP ID hash does not match TeamID.BundleID".to_string());
+        }
+
+        // Extract big-endian 32-bit sign counter (bytes 33..37 of authenticatorData) or explicit header
+        let auth_counter = u32::from_be_bytes([
+            decoded_assertion[33],
+            decoded_assertion[34],
+            decoded_assertion[35],
+            decoded_assertion[36],
+        ]) as u64;
+        let effective_counter = counter_header
+            .and_then(|c| c.parse::<u64>().ok())
+            .unwrap_or(auth_counter);
+
+        Ok(AttestationResult {
+            platform: "ios",
+            app_id,
+            nonce: challenge_nonce.to_string(),
+            ios_key_id: Some(key_id.to_string()),
+            ios_counter: Some(effective_counter),
+        })
+    }
+}

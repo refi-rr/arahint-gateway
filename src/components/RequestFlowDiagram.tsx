@@ -209,6 +209,7 @@ export const RequestFlowDiagram: React.FC<RequestFlowDiagramProps> = ({
             [
               { id: 'success_200', label: '200 OK Normal' },
               { id: 'auth_401', label: '401 Auth Denied' },
+              { id: 'attest_403', label: '403 App Attest' },
               { id: 'ratelimit_429', label: '429 Rate Limit' },
             ] as const
           ).map((sc) => {

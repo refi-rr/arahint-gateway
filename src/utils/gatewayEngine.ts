@@ -320,6 +320,62 @@ export function resolveResponseTemplate(
   };
 }
 
+export function generateHostDockerComposeYaml(
+  infra: HostInfraConfig = DEFAULT_HOST_INFRA_CONFIG
+): string {
+  const safePgHost = infra.pgHost.trim() || 'host.docker.internal';
+  const safePgDb = infra.pgDatabase.trim() || 'aegisgate';
+  const safeRedisHost = infra.redisHost.trim() || 'host.docker.internal';
+  const safePrefix = infra.redisKeyPrefix.trim() || 'aegis:rl';
+
+  return [
+    '# AegisGate — docker-compose.yml (FE Port 8130 & BE Port 8131 ONLY)',
+    '# PostgreSQL and Redis remain on the host machine (excluded from compose).',
+    '# Start with: docker compose pull && docker compose up -d',
+    '',
+    'services:',
+    '  aegisgate-gateway:',
+    '    image: ${AEGIS_BE_IMAGE:-ghcr.io/<YOUR_GITHUB_ORG>/aegisgate-gateway:latest}',
+    '    container_name: aegisgate-gateway',
+    '    restart: unless-stopped',
+    '    extra_hosts:',
+    '      - "host.docker.internal:host-gateway"',
+    '    env_file:',
+    '      - ${AEGIS_ENV_FILE:-.env}',
+    '    environment:',
+    `      DATABASE_URL: "\${DATABASE_URL:-postgres://<DB_USER>:<DB_PASSWORD>@${safePgHost}:${infra.pgPort}/${safePgDb}?sslmode=${infra.pgSslMode}}"`,
+    `      PG_MAX_CONNECTIONS: "\${PG_MAX_CONNECTIONS:-${infra.pgMaxConnections}}"`,
+    `      REDIS_URL: "\${REDIS_URL:-redis://:<REDIS_PASSWORD>@${safeRedisHost}:${infra.redisPort}/${infra.redisDb}}"`,
+    `      REDIS_KEY_PREFIX: "\${REDIS_KEY_PREFIX:-${safePrefix}}"`,
+    '    ports:',
+    '      - "8131:8131"',
+    '      - "8443:8443"',
+    '      - "127.0.0.1:9090:9090"',
+    '    volumes:',
+    '      - aegisgate-lkg:/var/lib/aegisgate',
+    '    networks:',
+    '      - aegisgate-net',
+    '',
+    '  aegisgate-fe:',
+    '    image: ${AEGIS_FE_IMAGE:-ghcr.io/<YOUR_GITHUB_ORG>/aegisgate-fe:latest}',
+    '    container_name: aegisgate-fe',
+    '    restart: unless-stopped',
+    '    depends_on:',
+    '      - aegisgate-gateway',
+    '    ports:',
+    '      - "8130:8130"',
+    '    networks:',
+    '      - aegisgate-net',
+    '',
+    'volumes:',
+    '  aegisgate-lkg:',
+    '',
+    'networks:',
+    '  aegisgate-net:',
+    '    driver: bridge',
+  ].join('\n');
+}
+
 export function generateHostDockerRunScript(
   infra: HostInfraConfig = DEFAULT_HOST_INFRA_CONFIG
 ): string {
@@ -330,8 +386,8 @@ export function generateHostDockerRunScript(
 
   return [
     '#!/usr/bin/env bash',
-    '# Standalone Docker Run Commands — Connects directly to Existing Host PostgreSQL & Host Redis',
-    '# (No docker-compose required; images are pulled from GitHub Container Registry)',
+    '# Alternative Standalone Docker Run Commands — Connects directly to Existing Host PostgreSQL & Host Redis',
+    '# (Or use docker-compose.yml for FE :8130 + BE :8131 without Postgres/Redis containers)',
     'set -euo pipefail',
     '',
     '# 1. Apply PostgreSQL schemas once to your existing host database:',
@@ -339,13 +395,15 @@ export function generateHostDockerRunScript(
     '#   -f gateway-rust/migrations/001_init_aegisgate.sql',
     `# psql "postgres://<DB_USER>:<DB_PASSWORD>@localhost:${infra.pgPort}/${safePgDb}?sslmode=${infra.pgSslMode}" \\`,
     '#   -f gateway-rust/migrations/002_p0_p1_production_baseline.sql',
+    `# psql "postgres://<DB_USER>:<DB_PASSWORD>@localhost:${infra.pgPort}/${safePgDb}?sslmode=${infra.pgSslMode}" \\`,
+    '#   -f gateway-rust/migrations/003_mobile_app_attestation.sql',
     '',
-    '# 2. Run Rust Gateway Container (connects to Host PostgreSQL & Host Redis via host.docker.internal):',
+    '# 2. Run Rust Gateway Container (BE Port 8131, connects to Host PostgreSQL & Host Redis via host.docker.internal):',
     'docker run -d \\',
     '  --name aegisgate-gateway \\',
     '  --restart unless-stopped \\',
     '  --add-host=host.docker.internal:host-gateway \\',
-    '  -p 8080:8080 \\',
+    '  -p 8131:8131 \\',
     '  -p 8443:8443 \\',
     '  -p 127.0.0.1:9090:9090 \\',
     `  -e DATABASE_URL="postgres://<DB_USER>:<DB_PASSWORD>@${safePgHost}:${infra.pgPort}/${safePgDb}?sslmode=${infra.pgSslMode}" \\`,
@@ -360,11 +418,11 @@ export function generateHostDockerRunScript(
     '  -v "$(pwd)/gateway.yaml:/etc/aegisgate/gateway.yaml:ro" \\',
     '  ghcr.io/<YOUR_GITHUB_ORG>/aegisgate-gateway:latest',
     '',
-    '# 3. Run Frontend Dashboard Container separately on Port 8300:',
+    '# 3. Run Frontend Dashboard Container separately on Port 8130:',
     'docker run -d \\',
     '  --name aegisgate-fe \\',
     '  --restart unless-stopped \\',
-    '  -p 8300:8300 \\',
+    '  -p 8130:8130 \\',
     '  ghcr.io/<YOUR_GITHUB_ORG>/aegisgate-fe:latest',
     '',
     '# Host Firewall / Bind Checklist (Linux Host):',

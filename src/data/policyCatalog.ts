@@ -264,6 +264,24 @@ export const GRAVITEE_POLICY_CATALOG: PolicyPluginDefinition[] = [
     },
   },
   {
+    id: 'mobile-app-attestation',
+    name: 'Mobile App Attestation',
+    category: 'Security',
+    phases: ['REQUEST'],
+    enterprise: true,
+    version: '1.2.0',
+    shortDescription:
+      'Verify genuine Android (Google Play Integrity API) and iOS (Apple App Attest) mobile binaries with Redis single-use challenge nonces.',
+    defaultConfig: {
+      mode: 'enforce',
+      androidPackage: 'id.finpay.mobile',
+      requireStrongIntegrity: true,
+      iosTeamId: '9A8B7C6D5E',
+      iosBundleId: 'id.finpay.mobile.ios',
+      nonceTtlSec: 180,
+    },
+  },
+  {
     id: 'ip-filtering',
     name: 'IP Filtering',
     category: 'Security',

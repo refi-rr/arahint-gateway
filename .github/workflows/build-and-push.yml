@@ -47,7 +47,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # Job 2: Build Frontend Control Plane (Port 8300) separately & push to registry
+  # Job 2: Build Frontend Control Plane (Port 8130) separately & push to registry
   build-frontend-control-plane:
     runs-on: ubuntu-latest
     permissions:
@@ -68,7 +68,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build & Push Frontend Dashboard Image (Port 8300)
+      - name: Build & Push Frontend Dashboard Image (Port 8130)
         uses: docker/build-push-action@v6
         with:
           context: .

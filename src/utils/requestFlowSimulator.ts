@@ -2,7 +2,7 @@ import { GatewayService, HttpMethod, MappedRoute } from '../types/gateway';
 import { convertPayload } from './gatewayEngine';
 import { buildRfc9457Problem, DEFAULT_PRODUCTION_POLICY } from './productionBaseline';
 
-export type FlowScenario = 'success_200' | 'auth_401' | 'ratelimit_429';
+export type FlowScenario = 'success_200' | 'auth_401' | 'attest_403' | 'ratelimit_429';
 
 export type FlowStageId =
   | 'client'
@@ -114,6 +114,11 @@ export function buildRequestFlowSimulation(
       requestHeaders['X-Api-Key'] = `ag_live_${service.slug.slice(0, 8)}_9c8e1f`;
     }
   }
+  const hasMobileAttest = prodPolicy.mobileAttestationMode !== 'off';
+  if (scenario !== 'auth_401' && scenario !== 'attest_403' && hasMobileAttest) {
+    requestHeaders['X-Play-Integrity-Token'] = 'eyJhbGciOiJBMjU2S1ciLCJlbmMiOiJBMjU2R0NNIn0...';
+    requestHeaders['X-Android-Package'] = prodPolicy.androidPackageNames[0] || 'id.finpay.mobile';
+  }
   if (prodPolicy.hmacSnapEnabled) {
     requestHeaders['X-TIMESTAMP'] = '2026-12-18T08:15:00+07:00';
     requestHeaders['X-SIGNATURE'] = 'hmac_sha512_8f9a...c41b';
@@ -136,7 +141,11 @@ export function buildRequestFlowSimulation(
       status: 'pass',
       headersSummary: [
         `${route.method} ${route.gatewayPath}`,
-        scenario === 'auth_401' ? 'No valid credential attached' : `Auth: ${authLabel}`,
+        scenario === 'auth_401'
+          ? 'No valid credential attached'
+          : scenario === 'attest_403'
+            ? 'Unrecognized APK / missing Play Integrity token'
+            : `Auth: ${authLabel}`,
       ],
       detail: `Consumer application initiates ${route.method} call to the auto-mapped OpenAPI route "${route.summary || route.upstreamPath}".`,
     },
@@ -159,21 +168,32 @@ export function buildRequestFlowSimulation(
       id: 'path_auth',
       stepNumber: 3,
       label: 'Auth & Guard',
-      sublabel: authLabel,
-      protocolTag: prodPolicy.hmacSnapEnabled ? 'JWKS + HMAC' : 'JWKS / Key',
+      sublabel: hasMobileAttest ? 'JWT + App Attest' : authLabel,
+      protocolTag: hasMobileAttest
+        ? 'JWKS + Attest'
+        : prodPolicy.hmacSnapEnabled
+          ? 'JWKS + HMAC'
+          : 'JWKS / Key',
       latencyMs: 0.7,
-      status: scenario === 'auth_401' ? 'blocked' : 'pass',
+      status: scenario === 'auth_401' || scenario === 'attest_403' ? 'blocked' : 'pass',
       headersSummary:
         scenario === 'auth_401'
           ? ['401 Unauthorized (RFC 9457)', 'Missing or revoked Bearer / API Key']
-          : [
-              `Verified: ${authLabel}`,
-              `Injected: X-Internal-Tenant & X-Internal-Sig`,
-            ],
+          : scenario === 'attest_403'
+            ? [
+                '403 App Attestation Required (RFC 9457)',
+                'Google Play Integrity / Apple App Attest failed',
+              ]
+            : [
+                `Verified: ${authLabel}${hasMobileAttest ? ' + Play Integrity / App Attest' : ''}`,
+                'Injected: X-Tenant-Id & X-Aegis-Internal-Sig',
+              ],
       detail:
         scenario === 'auth_401'
           ? 'Gateway rejects request immediately at the edge with RFC 9457 Problem Details before touching Host Redis or upstream backends.'
-          : 'Verifies token signature against cached JWKS keys, checks instant revocation list, strips client-spoofed headers, and signs internal identity.',
+          : scenario === 'attest_403'
+            ? 'Mobile App Attestation rejected a tampered APK, rooted emulator, or replayed iOS App Attest assertion with HTTP 403 before reaching Host Redis or backend services.'
+            : 'Verifies token signature against cached JWKS keys, checks instant revocation list, validates Mobile App Attestation (Play Integrity / App Attest) when enabled, and signs internal identity.',
     },
     {
       id: 'redis_ratelimit',
@@ -183,7 +203,7 @@ export function buildRequestFlowSimulation(
       protocolTag: 'Lua Quota',
       latencyMs: 0.9,
       status:
-        scenario === 'auth_401'
+        scenario === 'auth_401' || scenario === 'attest_403'
           ? 'skipped'
           : scenario === 'ratelimit_429'
             ? 'blocked'
@@ -279,6 +299,41 @@ export function buildRequestFlowSimulation(
         headers: {
           'Content-Type': 'application/problem+json',
           'WWW-Authenticate': 'Bearer realm="aegisgate"',
+          'X-Request-Id': traceId,
+          'X-Aegis-Crypto': service.pqcCipherSuite,
+        },
+        body: JSON.stringify(problem, null, 2),
+      },
+    };
+  }
+
+  if (scenario === 'attest_403') {
+    const problem = buildRfc9457Problem(
+      403,
+      'mobile-attestation-failed',
+      'App Attestation Required',
+      'Google Play Integrity / Apple App Attest verification failed (unrecognized binary or invalid challenge nonce).',
+      route.gatewayPath,
+      traceId
+    );
+    return {
+      scenario,
+      apiName: service.name,
+      routeId: route.id,
+      method: route.method,
+      gatewayPath: route.gatewayPath,
+      upstreamUrl: fullUpstreamUrl,
+      statusCode: 403,
+      statusText: 'Forbidden',
+      totalLatencyMs,
+      blockedAtStageId: 'path_auth',
+      traceId,
+      stages,
+      requestPreview: { headers: requestHeaders, body: requestBody },
+      responsePreview: {
+        contentType: 'application/problem+json',
+        headers: {
+          'Content-Type': 'application/problem+json',
           'X-Request-Id': traceId,
           'X-Aegis-Crypto': service.pqcCipherSuite,
         },

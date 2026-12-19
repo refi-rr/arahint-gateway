@@ -4,6 +4,7 @@ import { RUST_BLUEPRINT_FILES } from '../data/seedData';
 import { GatewayService, HostInfraConfig, Tenant } from '../types/gateway';
 import {
   DEFAULT_HOST_INFRA_CONFIG,
+  generateHostDockerComposeYaml,
   generateHostDockerRunScript,
   generatePingoraYaml,
 } from '../utils/gatewayEngine';
@@ -28,6 +29,11 @@ export const RustBlueprintSection: React.FC<RustBlueprintSectionProps> = ({
   const liveYaml = useMemo(
     () => generatePingoraYaml(tenants, services, hostInfra),
     [tenants, services, hostInfra]
+  );
+
+  const liveDockerCompose = useMemo(
+    () => generateHostDockerComposeYaml(hostInfra),
+    [hostInfra]
   );
 
   const liveDockerRun = useMemo(
@@ -61,14 +67,21 @@ export const RustBlueprintSection: React.FC<RustBlueprintSectionProps> = ({
             role: 'Auto-synced routing, policy, Host PostgreSQL, and Host Redis configuration',
             content: liveYaml,
           }
-        : activeTab === 'docker_run'
+        : activeTab === 'docker_compose'
           ? {
-              id: 'docker_run',
-              path: 'docker-run-host.sh (Standalone — No Compose)',
-              role: 'Direct docker run commands connecting the Rust gateway container to existing Host PostgreSQL & Host Redis',
-              content: liveDockerRun,
+              id: 'docker_compose',
+              path: 'docker-compose.yml (FE :8130 + BE :8131 — Host PG/Redis External)',
+              role: 'Runs only FE (8130) & BE (8131) containers while bridging directly to Host PostgreSQL & Host Redis',
+              content: liveDockerCompose,
             }
-          : RUST_BLUEPRINT_FILES.find((f) => f.id === activeTab) || RUST_BLUEPRINT_FILES[0];
+          : activeTab === 'docker_run'
+            ? {
+                id: 'docker_run',
+                path: 'docker-run-host.sh (Standalone Alternative)',
+                role: 'Direct docker run commands connecting the Rust gateway container to existing Host PostgreSQL & Host Redis',
+                content: liveDockerRun,
+              }
+            : RUST_BLUEPRINT_FILES.find((f) => f.id === activeTab) || RUST_BLUEPRINT_FILES[0];
 
   const handleCopy = () => {
     void navigator.clipboard?.writeText(currentFile.content);
@@ -112,7 +125,7 @@ export const RustBlueprintSection: React.FC<RustBlueprintSectionProps> = ({
             Host PostgreSQL + Host Redis
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            Connects directly to PostgreSQL &amp; Redis already running on your host via <code className="font-mono">DATABASE_URL</code> and <code className="font-mono">REDIS_URL</code> — no compose stack needed.
+            Connects directly to PostgreSQL &amp; Redis already running on your host via <code className="font-mono">DATABASE_URL</code> and <code className="font-mono">REDIS_URL</code> (excluded from compose).
           </p>
         </div>
 
@@ -121,10 +134,10 @@ export const RustBlueprintSection: React.FC<RustBlueprintSectionProps> = ({
             Automated CI/CD &amp; Runtime
           </p>
           <p className="mt-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
-            GitHub Runner · FE :8300 · GW :8443
+            GitHub Runner · FE :8130 · BE :8131
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            Rust compiles on GitHub Actions Runners and publishes separate standalone containers for Dashboard (<code className="font-mono">8300</code>) and Gateway (<code className="font-mono">8080/8443</code>).
+            Rust compiles on GitHub Actions Runners and publishes separate standalone containers for Dashboard (<code className="font-mono">8130</code>) and Gateway (<code className="font-mono">8131/8443</code>).
           </p>
         </div>
       </section>
@@ -144,7 +157,7 @@ export const RustBlueprintSection: React.FC<RustBlueprintSectionProps> = ({
             </p>
           </div>
           <span className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 px-2.5 py-1 rounded-md whitespace-nowrap">
-            Direct Host Bridge · No Compose
+            FE/BE Compose · External Host PG/Redis
           </span>
         </div>
 
@@ -334,6 +347,20 @@ export const RustBlueprintSection: React.FC<RustBlueprintSectionProps> = ({
               }`}
             >
               INTEGRATION_GUIDE.md
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('docker_compose');
+                setCopied(false);
+              }}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'docker_compose'
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              docker-compose.yml
             </button>
             <button
               type="button"

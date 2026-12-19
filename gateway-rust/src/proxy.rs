@@ -20,7 +20,7 @@ use crate::resilience::{
 use crate::security::{
     build_rfc9457_body, check_json_threat, enforce_tenant_anti_spoofing, is_ip_allowed,
     normalize_request_path, resolve_client_ip, sign_internal_identity_context,
-    verify_hmac_snap_signature, JwtVerifier,
+    verify_hmac_snap_signature, JwtVerifier, MobileAttestationPolicy, MobileAttestationVerifier,
 };
 use crate::storage::HostDatastores;
 
@@ -38,6 +38,8 @@ fn default_connect_ms() -> u64 { 1500 }
 fn default_read_ms() -> u64 { 8000 }
 fn default_write_ms() -> u64 { 5000 }
 fn default_retries() -> u32 { 2 }
+fn default_attest_mode() -> String { "off".to_string() }
+fn default_nonce_ttl() -> u64 { 180 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteRule {
@@ -92,6 +94,20 @@ pub struct RouteRule {
     pub safe_retry_max_attempts: u32,
     #[serde(default)]
     pub required_scopes: Vec<String>,
+    #[serde(default = "default_attest_mode")]
+    pub mobile_attestation_mode: String,
+    #[serde(default)]
+    pub android_package_names: Vec<String>,
+    #[serde(default)]
+    pub android_cert_sha256_digests: Vec<String>,
+    #[serde(default)]
+    pub android_require_strong_integrity: bool,
+    #[serde(default)]
+    pub ios_team_id: String,
+    #[serde(default)]
+    pub ios_bundle_ids: Vec<String>,
+    #[serde(default = "default_nonce_ttl")]
+    pub attestation_nonce_ttl_sec: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -120,6 +136,7 @@ pub struct ProxyContext {
     pub buffered_req_body: Vec<u8>,
     pub buffered_resp_body: Vec<u8>,
     pub cache_key: Option<String>,
+    pub attested_platform: Option<String>,
     pub response_status: u16,
 }
 
@@ -127,6 +144,7 @@ pub struct AegisGatewayProxy {
     config: Arc<ArcSwap<GatewayRuntimeConfig>>,
     datastores: Arc<HostDatastores>,
     jwt_verifier: Arc<JwtVerifier>,
+    mobile_attest_verifier: Arc<MobileAttestationVerifier>,
     circuit_breakers: Arc<CircuitBreakerRegistry>,
     audit_logger: BoundedAuditLogger,
     metrics: Arc<GatewayMetrics>,
@@ -163,6 +181,7 @@ impl AegisGatewayProxy {
             config,
             datastores,
             jwt_verifier: Arc::new(JwtVerifier::from_env()),
+            mobile_attest_verifier: Arc::new(MobileAttestationVerifier::from_env()),
             circuit_breakers: Arc::new(CircuitBreakerRegistry::new()),
             audit_logger,
             metrics,
@@ -224,6 +243,7 @@ impl ProxyHttp for AegisGatewayProxy {
             buffered_req_body: Vec::new(),
             buffered_resp_body: Vec::new(),
             cache_key: None,
+            attested_platform: None,
             response_status: 200,
         }
     }
@@ -265,6 +285,27 @@ impl ProxyHttp for AegisGatewayProxy {
             }
         };
         ctx.normalized_path = normalized.clone();
+
+        // Built-in Mobile App Attestation Challenge Nonce Endpoint (single-use Redis TTL)
+        if normalized == "/_aegis/attestation/challenge" && ctx.method == "GET" {
+            let nonce = format!("att_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            let ttl_sec: u64 = 180;
+            let _ = self.datastores.issue_attestation_nonce(&nonce, ttl_sec).await;
+            let body = serde_json::json!({
+                "challenge": nonce,
+                "expires_in_sec": ttl_sec,
+                "supported_providers": ["google_play_integrity", "apple_app_attest"]
+            })
+            .to_string();
+            let mut resp = ResponseHeader::build(200, None)?;
+            resp.insert_header("Content-Type", "application/json; charset=utf-8")?;
+            resp.insert_header("Cache-Control", "no-store")?;
+            resp.insert_header("X-Request-Id", &ctx.trace_id)?;
+            resp.insert_header("Content-Length", body.len().to_string())?;
+            session.write_response_header(Box::new(resp), false).await?;
+            session.write_response_body(Some(Bytes::from(body)), true).await?;
+            return Ok(true);
+        }
 
         // Lockdown internal diagnostic paths on public edge listener
         if matches!(normalized.as_str(), "/metrics" | "/debug" | "/swagger" | "/openapi.json") {
@@ -471,6 +512,123 @@ impl ProxyHttp for AegisGatewayProxy {
             }
         }
 
+        // Stage 6b: Mobile App Attestation (Google Play Integrity API & Apple App Attest)
+        if route.mobile_attestation_mode != "off" {
+            let policy = MobileAttestationPolicy {
+                mode: route.mobile_attestation_mode.clone(),
+                android_package_names: route.android_package_names.clone(),
+                android_cert_sha256_digests: route.android_cert_sha256_digests.clone(),
+                android_require_strong_integrity: route.android_require_strong_integrity,
+                ios_team_id: route.ios_team_id.clone(),
+                ios_bundle_ids: route.ios_bundle_ids.clone(),
+                nonce_ttl_sec: route.attestation_nonce_ttl_sec,
+            };
+
+            let play_token = req_hdr
+                .headers
+                .get("x-play-integrity-token")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let play_pkg = req_hdr
+                .headers
+                .get("x-android-package")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+
+            let ios_assertion = req_hdr
+                .headers
+                .get("x-apple-app-attest-assertion")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let ios_key_id = req_hdr
+                .headers
+                .get("x-apple-app-attest-key-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let ios_bundle = req_hdr
+                .headers
+                .get("x-ios-bundle-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let ios_challenge = req_hdr
+                .headers
+                .get("x-apple-app-attest-challenge")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let ios_counter = req_hdr
+                .headers
+                .get("x-apple-app-attest-counter")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+
+            let attest_result = if let (Some(tok), Some(pkg)) = (play_token.as_deref(), play_pkg.as_deref()) {
+                self.mobile_attest_verifier
+                    .verify_android_play_integrity(tok, pkg, &policy)
+                    .await
+            } else if let (Some(assertion), Some(kid), Some(bundle), Some(ch)) = (
+                ios_assertion.as_deref(),
+                ios_key_id.as_deref(),
+                ios_bundle.as_deref(),
+                ios_challenge.as_deref(),
+            ) {
+                self.mobile_attest_verifier.verify_ios_app_attest(
+                    assertion,
+                    kid,
+                    bundle,
+                    ch,
+                    ios_counter.as_deref(),
+                    &policy,
+                )
+            } else {
+                Err("Missing Mobile App Attestation headers (X-Play-Integrity-Token or X-Apple-App-Attest-Assertion)".to_string())
+            };
+
+            let final_attest: std::result::Result<String, String> = match attest_result {
+                Ok(res) => {
+                    // Single-use nonce replay check via Host Redis
+                    if let Some(false) = self.datastores.consume_attestation_nonce(&res.nonce).await {
+                        Err("Attestation challenge nonce expired or already consumed (replay detected)".to_string())
+                    } else if let (Some(kid), Some(cnt)) = (res.ios_key_id.as_deref(), res.ios_counter) {
+                        if let Some(false) = self.datastores.advance_ios_attest_counter(kid, cnt).await {
+                            Err("Apple App Attest assertion counter replay detected".to_string())
+                        } else {
+                            Ok(format!("{}:{}", res.platform, res.app_id))
+                        }
+                    } else {
+                        Ok(format!("{}:{}", res.platform, res.app_id))
+                    }
+                }
+                Err(reason) => Err(reason),
+            };
+
+            match final_attest {
+                Ok(attested_tag) => {
+                    ctx.attested_platform = Some(attested_tag);
+                }
+                Err(reason) => {
+                    if route.mobile_attestation_mode == "enforce" {
+                        return self
+                            .send_problem(
+                                session,
+                                ctx,
+                                403,
+                                "mobile-attestation-failed",
+                                "App Attestation Required",
+                                &reason,
+                                &[],
+                            )
+                            .await;
+                    }
+                    tracing::warn!(
+                        trace_id = %ctx.trace_id,
+                        route = %route.path_prefix,
+                        reason = %reason,
+                        "Mobile App Attestation shadow mode violation"
+                    );
+                }
+            }
+        }
+
         // Stage 7: Idempotency-Key Replay Guard (for financial POST / webhooks)
         if route.idempotency_required && ctx.method == "POST" {
             let idem_key = req_hdr.headers.get("idempotency-key").and_then(|v| v.to_str().ok());
@@ -668,6 +826,7 @@ impl ProxyHttp for AegisGatewayProxy {
             "x-aegis-tenant",
             "x-verified-sub",
             "x-aegis-internal-sig",
+            "x-aegis-app-attested",
             "x-forwarded-user",
         ] {
             upstream_request.remove_header(spoofable);
@@ -685,6 +844,9 @@ impl ProxyHttp for AegisGatewayProxy {
             upstream_request.insert_header("X-Verified-Sub", &ctx.verified_sub)?;
             upstream_request.insert_header("X-Aegis-Internal-Sig", internal_sig)?;
             upstream_request.insert_header("X-Aegis-PQC-KEX", "X25519MLKEM768")?;
+            if let Some(attested) = &ctx.attested_platform {
+                upstream_request.insert_header("X-Aegis-App-Attested", attested)?;
+            }
             if let Some(spiffe) = &route.mesh_mtls_spiffe {
                 upstream_request.insert_header("X-Forwarded-Client-Cert", spiffe)?;
             }

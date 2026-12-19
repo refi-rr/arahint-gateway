@@ -186,7 +186,7 @@ fn main() {
     );
     let mut gateway_service = http_proxy_service(&server.configuration, proxy_app);
 
-    gateway_service.add_tcp("0.0.0.0:8080");
+    gateway_service.add_tcp("0.0.0.0:8131");
 
     if let (Ok(cert), Ok(key)) = (
         std::env::var("AEGIS_TLS_CERT"),
@@ -199,7 +199,7 @@ fn main() {
         info!("PQC TLS 1.3 listener enabled on 0.0.0.0:8443 (X25519MLKEM768)");
     }
 
-    info!("AegisGate P0+P1 Data Plane ready on :8080 (HTTP), :8443 (PQC TLS), :9090 (Admin/Metrics)");
+    info!("AegisGate P0+P1 Data Plane ready on :8131 (HTTP), :8443 (PQC TLS), :9090 (Admin/Metrics)");
     server.add_service(gateway_service);
     server.run_forever();
 }

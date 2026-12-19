@@ -114,7 +114,7 @@ export const OverviewSection: React.FC<OverviewSectionProps> = ({
             Active Engine
           </p>
           <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-            Console :8300 · Gateway :8443
+            Console :8130 · Gateway :8131
           </p>
         </div>
       </section>

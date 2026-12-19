@@ -1,0 +1,47 @@
+# AegisGate — Docker Compose for FE (Port 8130) & BE (Port 8131) ONLY
+# PostgreSQL and Redis are intentionally EXCLUDED here because they already run on the host.
+# Both containers connect to Host PostgreSQL & Host Redis via `host.docker.internal`.
+#
+# Quick start:
+#   1. cp .env.example .env   (fill in DATABASE_URL, REDIS_URL, and secrets)
+#   2. docker compose pull && docker compose up -d
+
+services:
+  # BE: Rust Pingora API Gateway Data Plane (Client Web / Mobile / Partner API traffic)
+  aegisgate-gateway:
+    image: ${AEGIS_BE_IMAGE:-ghcr.io/<your-org>/aegisgate-gateway:latest}
+    container_name: aegisgate-gateway
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - ${AEGIS_ENV_FILE:-.env}
+    ports:
+      - "8131:8131"           # HTTP API Gateway Data Plane (client traffic)
+      - "8443:8443"           # Optional Post-Quantum TLS 1.3 (X25519MLKEM768)
+      - "127.0.0.1:9090:9090" # Internal admin probes & Prometheus metrics (localhost only)
+    volumes:
+      - aegisgate-lkg:/var/lib/aegisgate
+      # Optional static fallback config (DB + LKG snapshot take precedence):
+      # - ./gateway.yaml:/etc/aegisgate/gateway.yaml:ro
+    networks:
+      - aegisgate-net
+
+  # FE: Control Plane Dashboard & Developer Portal (Admin / Tenant / Developer UI)
+  aegisgate-fe:
+    image: ${AEGIS_FE_IMAGE:-ghcr.io/<your-org>/aegisgate-fe:latest}
+    container_name: aegisgate-fe
+    restart: unless-stopped
+    depends_on:
+      - aegisgate-gateway
+    ports:
+      - "8130:8130"           # Control Plane Dashboard & Developer Portal
+    networks:
+      - aegisgate-net
+
+volumes:
+  aegisgate-lkg:
+
+networks:
+  aegisgate-net:
+    driver: bridge

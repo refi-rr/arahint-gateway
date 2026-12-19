@@ -292,6 +292,7 @@ export interface GatewayService {
 export type RateLimitKeyStrategy = 'jwt_sub_tenant' | 'api_key' | 'tenant_service' | 'client_ip';
 export type RedisFailMode = 'fail_open' | 'fail_closed';
 export type OasValidationMode = 'off' | 'shadow' | 'enforce';
+export type MobileAttestationMode = 'off' | 'shadow' | 'enforce';
 
 export interface ProductionBaselinePolicy {
   killSwitchEnabled: boolean;
@@ -314,6 +315,13 @@ export interface ProductionBaselinePolicy {
   readTimeoutMs: number;
   writeTimeoutMs: number;
   safeRetryMaxAttempts: number;
+  mobileAttestationMode: MobileAttestationMode;
+  androidPackageNames: string[];
+  androidCertSha256Digests: string[];
+  androidRequireStrongIntegrity: boolean;
+  iosTeamId: string;
+  iosBundleIds: string[];
+  attestationNonceTtlSec: number;
 }
 
 export interface MakerCheckerRevision {

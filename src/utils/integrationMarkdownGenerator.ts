@@ -145,6 +145,11 @@ export function generateIntegrationMarkdown(
     sections.push(`- **Backend Encryption (mTLS)**: ${api.meshMtlsEnabled ? 'Enabled (mutual TLS required between gateway and backend)' : 'Disabled (standard upstream transport)'}`);
     sections.push(`- **Rate Limit & NAT Safety**: ${api.rateLimitRpm} req/min (burst: ${api.rateLimitBurst}) keyed by \`${p0.rateLimitKeyStrategy}\` · Redis outage mode: \`${p0.redisFailMode}\``);
     sections.push(`- **Hardening & Compliance (P0/P1)**: Path normalization ON · Max body \`${Math.round(p0.maxBodyBytes / 1024)} KB\` · OAS validation \`${p0.oasValidationMode}\` · UU PDP PII log scrubbing ${p0.piiScrubbingEnabled ? 'ON' : 'OFF'}${p0.hmacSnapEnabled ? ` · BI SNAP/HMAC signature required (±${p0.hmacTimestampWindowSec}s window)` : ''}${p0.idempotencyRequired ? ' · `Idempotency-Key` required on POST' : ''}`);
+    if (p0.mobileAttestationMode !== 'off') {
+      sections.push(
+        `- **Mobile App Attestation (\`${p0.mobileAttestationMode.toUpperCase()}\`)**: Fetch single-use nonce from \`GET ${gatewayHost}/_aegis/attestation/challenge\` (TTL \`${p0.attestationNonceTtlSec}s\`). Android sends \`X-Play-Integrity-Token\` + \`X-Android-Package\` (allowed: \`${p0.androidPackageNames.join(', ') || '*'}\`${p0.androidRequireStrongIntegrity ? ', requires MEETS_STRONG_INTEGRITY' : ''}); iOS sends \`X-Apple-App-Attest-Assertion\`, \`X-Apple-App-Attest-Key-Id\`, \`X-Ios-Bundle-Id\`, \`X-Apple-App-Attest-Challenge\` (Team ID: \`${p0.iosTeamId || 'unset'}\`, bundles: \`${p0.iosBundleIds.join(', ') || '*'}\`). Gateway injects verified \`X-Aegis-App-Attested\` header upstream.`
+      );
+    }
     sections.push(`- **Resilience**: Circuit Breaker (${p0.cbFailureThreshold} failures → ${p0.cbOpenSeconds}s open) · Timeouts (connect ${p0.connectTimeoutMs}ms / read ${p0.readTimeoutMs}ms / write ${p0.writeTimeoutMs}ms) · Safe Idempotent Retries (${p0.safeRetryMaxAttempts})`);
     if (p0.killSwitchEnabled) {
       sections.push(`- **EMERGENCY KILL-SWITCH ACTIVE**: Route returns \`HTTP 503\` with \`Retry-After: ${p0.killSwitchRetryAfterSec}\`.`);
@@ -254,14 +259,14 @@ export function generateIntegrationMarkdown(
 
   sections.push('---');
   sections.push('');
-  sections.push('## Host PostgreSQL & Host Redis Integration (No Compose Required)');
+  sections.push('## Host PostgreSQL & Host Redis Integration (External Host — Excluded from Compose)');
   sections.push('');
   sections.push(
-    'AegisGate connects directly to your existing **PostgreSQL** and **Redis** services running on the host machine via environment variables:'
+    'AegisGate runs FE (`:8130`) and BE (`:8131`) via `docker-compose.yml` while connecting directly to your existing **Host PostgreSQL** and **Host Redis** services via environment variables:'
   );
-  sections.push(`- **PostgreSQL (Host)**: Stores tenants, API definitions, plans, SHA-256 API key hashes, and audit logs. Initialize once using \`gateway-rust/migrations/001_init_aegisgate.sql\`.`);
-  sections.push(`- **Redis (Host)**: Handles distributed per-minute rate-limit counters (\`${infra.redisKeyPrefix}:*\`) and short-lived API key validation cache (\`aegis:apikey:*\`).`);
-  sections.push('- **Docker-to-Host Bridge**: Start the gateway container with `--add-host=host.docker.internal:host-gateway` so `host.docker.internal` resolves directly to your host machine.');
+  sections.push(`- **PostgreSQL (Host)**: Stores tenants, API definitions, plans, SHA-256 API key hashes, and audit logs. Initialize once using \`gateway-rust/migrations/001_init_aegisgate.sql\`, \`002_p0_p1_production_baseline.sql\`, and \`003_mobile_app_attestation.sql\`.`);
+  sections.push(`- **Redis (Host)**: Handles distributed per-minute rate-limit counters (\`${infra.redisKeyPrefix}:*\`), attestation nonces, and short-lived API key validation cache (\`aegis:apikey:*\`).`);
+  sections.push('- **Docker-to-Host Bridge**: `docker-compose.yml` configures `extra_hosts: ["host.docker.internal:host-gateway"]` on `aegisgate-gateway` so `host.docker.internal` resolves directly to your host machine.');
   sections.push('');
   sections.push('## AI Agent & Deployment Environment Variables Template');
   sections.push('');

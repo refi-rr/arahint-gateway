@@ -26,6 +26,13 @@ export const DEFAULT_PRODUCTION_POLICY: ProductionBaselinePolicy = {
   readTimeoutMs: 8000,
   writeTimeoutMs: 5000,
   safeRetryMaxAttempts: 2,
+  mobileAttestationMode: 'off',
+  androidPackageNames: ['id.finpay.mobile'],
+  androidCertSha256Digests: ['A1:B2:C3:D4:E5:F6:77:88:99:00:AA:BB:CC:DD:EE:FF'],
+  androidRequireStrongIntegrity: true,
+  iosTeamId: '9A8B7C6D5E',
+  iosBundleIds: ['id.finpay.mobile.ios'],
+  attestationNonceTtlSec: 180,
 };
 
 export function resolveProductionPolicy(api: GatewayService): ProductionBaselinePolicy {
@@ -197,4 +204,125 @@ export function computeSimpleChecksum(input: string): string {
     hash = Math.imul(hash, 16777619);
   }
   return `sha256-${(hash >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export type MobileAttestationInput =
+  | {
+      platform: 'android';
+      packageName: string;
+      appRecognitionVerdict: 'PLAY_RECOGNIZED' | 'UNRECOGNIZED_VERSION' | 'UNEVALUATED';
+      certSha256Digest: string;
+      deviceVerdicts: string[];
+      nonceValid: boolean;
+    }
+  | {
+      platform: 'ios';
+      teamId: string;
+      bundleId: string;
+      keyId: string;
+      assertionValid: boolean;
+      nonceValid: boolean;
+      previousCounter: number;
+      currentCounter: number;
+    };
+
+export type MobileAttestationDecision =
+  | { action: 'BYPASSED'; reason: string }
+  | { action: 'ALLOWED'; attestedTag: string; summary: string }
+  | { action: 'SHADOW_LOGGED'; reason: string }
+  | { action: 'REJECT_403'; reason: string; problem: Rfc9457Problem };
+
+/**
+ * Pure verifier mirroring gateway-rust/src/security.rs MobileAttestationVerifier:
+ * - Android: Google Play Integrity (PLAY_RECOGNIZED, allowed packageName, APK cert SHA-256, device integrity, one-time nonce)
+ * - iOS: Apple App Attest (TeamID.BundleID RP ID binding, valid assertion, one-time challenge, monotonic sign counter)
+ */
+export function evaluateMobileAttestation(
+  policy: ProductionBaselinePolicy,
+  input: MobileAttestationInput,
+  instancePath: string,
+  traceId: string
+): MobileAttestationDecision {
+  if (policy.mobileAttestationMode === 'off') {
+    return { action: 'BYPASSED', reason: 'Mobile App Attestation is disabled for this route.' };
+  }
+
+  let failureReason: string | null = null;
+  let attestedTag = '';
+
+  if (input.platform === 'android') {
+    const allowedPkgs = policy.androidPackageNames.map((p) => p.toLowerCase());
+    if (allowedPkgs.length > 0 && !allowedPkgs.includes(input.packageName.trim().toLowerCase())) {
+      failureReason = `Android package "${input.packageName}" is not in allowed list.`;
+    } else if (input.appRecognitionVerdict !== 'PLAY_RECOGNIZED') {
+      failureReason = `Tampered or sideloaded APK rejected (${input.appRecognitionVerdict}).`;
+    } else if (
+      policy.androidCertSha256Digests.length > 0 &&
+      !policy.androidCertSha256Digests.some(
+        (d) => d.trim().toLowerCase() === input.certSha256Digest.trim().toLowerCase()
+      )
+    ) {
+      failureReason = 'Android APK signing certificate SHA-256 digest mismatch.';
+    } else if (
+      policy.androidRequireStrongIntegrity
+        ? !input.deviceVerdicts.includes('MEETS_STRONG_INTEGRITY')
+        : !input.deviceVerdicts.includes('MEETS_DEVICE_INTEGRITY') &&
+          !input.deviceVerdicts.includes('MEETS_STRONG_INTEGRITY')
+    ) {
+      failureReason = policy.androidRequireStrongIntegrity
+        ? 'Android device failed MEETS_STRONG_INTEGRITY hardware check (rooted/emulator).'
+        : 'Android device failed MEETS_DEVICE_INTEGRITY check.';
+    } else if (!input.nonceValid) {
+      failureReason = 'Play Integrity challenge nonce expired or already consumed (replay detected).';
+    } else {
+      attestedTag = `android:${input.packageName.trim()}`;
+    }
+  } else {
+    const allowedBundles = policy.iosBundleIds.map((b) => b.toLowerCase());
+    if (!policy.iosTeamId.trim()) {
+      failureReason = 'Apple Team ID is not configured on gateway.';
+    } else if (input.teamId.trim() !== policy.iosTeamId.trim()) {
+      failureReason = `Apple Team ID "${input.teamId}" does not match configured Team ID "${policy.iosTeamId}".`;
+    } else if (allowedBundles.length > 0 && !allowedBundles.includes(input.bundleId.trim().toLowerCase())) {
+      failureReason = `iOS Bundle ID "${input.bundleId}" is not in allowed list.`;
+    } else if (input.keyId.trim().length < 8) {
+      failureReason = 'Missing or malformed Apple App Attest Key ID.';
+    } else if (!input.assertionValid) {
+      failureReason = 'Apple App Attest cryptographic assertion / RP ID hash verification failed.';
+    } else if (!input.nonceValid) {
+      failureReason = 'Apple App Attest challenge nonce expired or already consumed (replay detected).';
+    } else if (input.currentCounter <= input.previousCounter) {
+      failureReason = `Apple App Attest sign counter replay detected (counter ${input.currentCounter} <= ${input.previousCounter}).`;
+    } else {
+      attestedTag = `ios:${input.teamId.trim()}.${input.bundleId.trim()}`;
+    }
+  }
+
+  if (!failureReason) {
+    return {
+      action: 'ALLOWED',
+      attestedTag,
+      summary: `Verified ${attestedTag} — injected X-Aegis-App-Attested header upstream.`,
+    };
+  }
+
+  if (policy.mobileAttestationMode === 'shadow') {
+    return {
+      action: 'SHADOW_LOGGED',
+      reason: `Shadow mode warning (request allowed): ${failureReason}`,
+    };
+  }
+
+  return {
+    action: 'REJECT_403',
+    reason: failureReason,
+    problem: buildRfc9457Problem(
+      403,
+      'mobile-attestation-failed',
+      'App Attestation Required',
+      failureReason,
+      instancePath,
+      traceId
+    ),
+  };
 }

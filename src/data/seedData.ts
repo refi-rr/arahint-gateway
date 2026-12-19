@@ -1573,7 +1573,7 @@ pub fn install_quantum_safe_provider() -> Result<(), String> {
   {
     id: 'docker_fe',
     path: 'docker/Dockerfile.frontend + nginx.fe.conf',
-    role: 'Separate Frontend Container strictly bound to Port 8300',
+    role: 'Separate Frontend Container strictly bound to Port 8130',
     language: 'dockerfile',
     content: `# docker/Dockerfile.frontend
 FROM node:22-alpine AS builder
@@ -1586,12 +1586,12 @@ RUN npm run build
 FROM nginx:1.27-alpine
 COPY docker/nginx.fe.conf /etc/nginx/conf.d/default.conf
 COPY --from=builder /app/dist /usr/share/nginx/html
-EXPOSE 8300
+EXPOSE 8130
 CMD ["nginx", "-g", "daemon off;"]
 
 # docker/nginx.fe.conf
 server {
-    listen 8300;
+    listen 8130;
     root /usr/share/nginx/html;
     location / { try_files $uri $uri/ /index.html; }
 }`,
@@ -1599,7 +1599,7 @@ server {
   {
     id: 'docker_be',
     path: 'docker/Dockerfile.gateway',
-    role: 'Multi-stage cargo-chef Rust build into minimal Distroless image',
+    role: 'Multi-stage cargo-chef Rust build into minimal Distroless image (BE Port 8131)',
     language: 'dockerfile',
     content: `FROM lukemathwalker/cargo-chef:latest-rust-1.83 AS chef
 WORKDIR /app
@@ -1616,7 +1616,7 @@ RUN cargo build --release --bin aegisgate-proxy
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=builder /app/target/release/aegisgate-proxy /usr/local/bin/aegisgate-proxy
-EXPOSE 8080 8443 9090
+EXPOSE 8131 8443 9090
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/aegisgate-proxy"]`,
   },

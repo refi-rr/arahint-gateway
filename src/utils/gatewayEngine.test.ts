@@ -473,11 +473,23 @@ test('Host PostgreSQL & Host Redis config integrates into YAML, standalone docke
   assert.match(yaml, /url_env: "DATABASE_URL"/);
   assert.match(yaml, /url_env: "REDIS_URL"/);
 
+  const { generateHostDockerComposeYaml } = await import('./gatewayEngine');
+  const composeYaml = generateHostDockerComposeYaml(customInfra);
+  assert.match(composeYaml, /aegisgate-gateway:/);
+  assert.match(composeYaml, /aegisgate-fe:/);
+  assert.match(composeYaml, /"8131:8131"/);
+  assert.match(composeYaml, /"8130:8130"/);
+  assert.match(composeYaml, /host\.docker\.internal:host-gateway/);
+  assert.match(composeYaml, /172\.17\.0\.1:5433\/aegis_prod\?sslmode=require/);
+  assert.match(composeYaml, /172\.17\.0\.1:6380\/2/);
+  assert.doesNotMatch(composeYaml, /^\s{2}(postgres|postgresql|redis):/m);
+
   const runScript = generateHostDockerRunScript(customInfra);
   assert.match(runScript, /--add-host=host\.docker\.internal:host-gateway/);
+  assert.match(runScript, /-p 8131:8131/);
+  assert.match(runScript, /-p 8130:8130/);
   assert.match(runScript, /172\.17\.0\.1:5433\/aegis_prod\?sslmode=require/);
   assert.match(runScript, /172\.17\.0\.1:6380\/2/);
-  assert.doesNotMatch(runScript, /docker compose|docker-compose up/i);
 
   const md = generateIntegrationMarkdown(manualRes.service, sampleTenant, { hostInfra: customInfra });
   assert.match(md, /Host PostgreSQL \| `172\.17\.0\.1:5433\/aegis_prod`/);
@@ -631,6 +643,130 @@ test('buildRequestFlowSimulation simulates 200 OK, 401 Auth Denied, and 429 Rate
   assert.equal(rlSim.stages.find((s) => s.id === 'redis_ratelimit')?.status, 'blocked');
   assert.equal(rlSim.stages.find((s) => s.id === 'upstream')?.status, 'skipped');
   assert.equal(rlSim.responsePreview.headers['Retry-After'], '42');
+
+  // 403 App Attest Denied: stops at Auth & Guard stage with RFC 9457 403
+  const attestSim = buildRequestFlowSimulation(manualRes.service, 0, 'attest_403');
+  assert.equal(attestSim.statusCode, 403);
+  assert.equal(attestSim.blockedAtStageId, 'path_auth');
+  assert.equal(attestSim.responsePreview.contentType, 'application/problem+json');
+});
+
+test('Mobile App Attestation enforces Google Play Integrity (Android) and Apple App Attest (iOS) with shadow/enforce modes', async () => {
+  const { DEFAULT_PRODUCTION_POLICY, evaluateMobileAttestation } = await import('./productionBaseline');
+
+  const enforcedPolicy = {
+    ...DEFAULT_PRODUCTION_POLICY,
+    mobileAttestationMode: 'enforce' as const,
+    androidPackageNames: ['id.finpay.mobile'],
+    androidCertSha256Digests: ['AA:BB:CC'],
+    androidRequireStrongIntegrity: true,
+    iosTeamId: '9A8B7C6D5E',
+    iosBundleIds: ['id.finpay.mobile.ios'],
+  };
+
+  // Valid Android Play Store binary + hardware strong integrity
+  const androidOk = evaluateMobileAttestation(
+    enforcedPolicy,
+    {
+      platform: 'android',
+      packageName: 'id.finpay.mobile',
+      appRecognitionVerdict: 'PLAY_RECOGNIZED',
+      certSha256Digest: 'AA:BB:CC',
+      deviceVerdicts: ['MEETS_DEVICE_INTEGRITY', 'MEETS_STRONG_INTEGRITY'],
+      nonceValid: true,
+    },
+    '/t/finpay/qris/v2/pay',
+    'tr_a1'
+  );
+  assert.equal(androidOk.action, 'ALLOWED');
+
+  // Tampered / sideloaded APK -> 403 RFC 9457
+  const tampered = evaluateMobileAttestation(
+    enforcedPolicy,
+    {
+      platform: 'android',
+      packageName: 'id.finpay.mobile',
+      appRecognitionVerdict: 'UNRECOGNIZED_VERSION',
+      certSha256Digest: 'AA:BB:CC',
+      deviceVerdicts: ['MEETS_STRONG_INTEGRITY'],
+      nonceValid: true,
+    },
+    '/t/finpay/qris/v2/pay',
+    'tr_a2'
+  );
+  assert.equal(tampered.action, 'REJECT_403');
+  if (tampered.action === 'REJECT_403') {
+    assert.equal(tampered.problem.status, 403);
+    assert.match(tampered.problem.type, /mobile-attestation-failed/);
+  }
+
+  // Rooted device missing MEETS_STRONG_INTEGRITY -> 403
+  const rooted = evaluateMobileAttestation(
+    enforcedPolicy,
+    {
+      platform: 'android',
+      packageName: 'id.finpay.mobile',
+      appRecognitionVerdict: 'PLAY_RECOGNIZED',
+      certSha256Digest: 'AA:BB:CC',
+      deviceVerdicts: ['MEETS_BASIC_INTEGRITY'],
+      nonceValid: true,
+    },
+    '/t/finpay/qris/v2/pay',
+    'tr_a3'
+  );
+  assert.equal(rooted.action, 'REJECT_403');
+
+  // Valid iOS Apple App Attest with monotonic counter
+  const iosOk = evaluateMobileAttestation(
+    enforcedPolicy,
+    {
+      platform: 'ios',
+      teamId: '9A8B7C6D5E',
+      bundleId: 'id.finpay.mobile.ios',
+      keyId: 'key_ios_12345678',
+      assertionValid: true,
+      nonceValid: true,
+      previousCounter: 10,
+      currentCounter: 11,
+    },
+    '/t/finpay/qris/v2/pay',
+    'tr_i1'
+  );
+  assert.equal(iosOk.action, 'ALLOWED');
+
+  // Replayed iOS sign counter -> 403
+  const iosReplay = evaluateMobileAttestation(
+    enforcedPolicy,
+    {
+      platform: 'ios',
+      teamId: '9A8B7C6D5E',
+      bundleId: 'id.finpay.mobile.ios',
+      keyId: 'key_ios_12345678',
+      assertionValid: true,
+      nonceValid: true,
+      previousCounter: 11,
+      currentCounter: 11,
+    },
+    '/t/finpay/qris/v2/pay',
+    'tr_i2'
+  );
+  assert.equal(iosReplay.action, 'REJECT_403');
+
+  // Shadow mode logs warning instead of blocking
+  const shadow = evaluateMobileAttestation(
+    { ...enforcedPolicy, mobileAttestationMode: 'shadow' },
+    {
+      platform: 'android',
+      packageName: 'id.finpay.mobile',
+      appRecognitionVerdict: 'UNRECOGNIZED_VERSION',
+      certSha256Digest: 'BAD',
+      deviceVerdicts: [],
+      nonceValid: true,
+    },
+    '/t/finpay/qris/v2/pay',
+    'tr_s1'
+  );
+  assert.equal(shadow.action, 'SHADOW_LOGGED');
 });
 
 

@@ -122,7 +122,14 @@ impl HostDatastores {
                 COALESCE(p.connect_timeout_ms, 1500) AS connect_timeout_ms,
                 COALESCE(p.read_timeout_ms, 8000) AS read_timeout_ms,
                 COALESCE(p.write_timeout_ms, 5000) AS write_timeout_ms,
-                COALESCE(p.safe_retry_max_attempts, 2) AS safe_retry_max_attempts
+                COALESCE(p.safe_retry_max_attempts, 2) AS safe_retry_max_attempts,
+                COALESCE(p.mobile_attestation_mode, 'off') AS mobile_attestation_mode,
+                COALESCE(p.android_package_names, '{}') AS android_package_names,
+                COALESCE(p.android_cert_sha256_digests, '{}') AS android_cert_sha256_digests,
+                COALESCE(p.android_require_strong_integrity, FALSE) AS android_require_strong_integrity,
+                COALESCE(p.ios_team_id, '') AS ios_team_id,
+                COALESCE(p.ios_bundle_ids, '{}') AS ios_bundle_ids,
+                COALESCE(p.attestation_nonce_ttl_sec, 180) AS attestation_nonce_ttl_sec
             FROM api_services s
             INNER JOIN tenants t ON t.id = s.tenant_id
             LEFT JOIN gateway_security_policies p ON p.service_id = s.id
@@ -186,6 +193,19 @@ impl HostDatastores {
                 write_timeout_ms: row.try_get::<i32, _>("write_timeout_ms").unwrap_or(5000) as u64,
                 safe_retry_max_attempts: row.try_get::<i32, _>("safe_retry_max_attempts").unwrap_or(2) as u32,
                 required_scopes: Vec::new(),
+                mobile_attestation_mode: row
+                    .try_get("mobile_attestation_mode")
+                    .unwrap_or_else(|_| "off".to_string()),
+                android_package_names: row.try_get("android_package_names").unwrap_or_default(),
+                android_cert_sha256_digests: row.try_get("android_cert_sha256_digests").unwrap_or_default(),
+                android_require_strong_integrity: row
+                    .try_get("android_require_strong_integrity")
+                    .unwrap_or(false),
+                ios_team_id: row.try_get("ios_team_id").unwrap_or_default(),
+                ios_bundle_ids: row.try_get("ios_bundle_ids").unwrap_or_default(),
+                attestation_nonce_ttl_sec: row
+                    .try_get::<i32, _>("attestation_nonce_ttl_sec")
+                    .unwrap_or(180) as u64,
             });
         }
         Some(routes)
@@ -237,6 +257,41 @@ impl HostDatastores {
             .await
             .ok()?;
         Some(claimed.is_some())
+    }
+
+    /// Issues a single-use cryptographic challenge nonce in Host Redis for Play Integrity / App Attest.
+    pub async fn issue_attestation_nonce(&self, nonce: &str, ttl_secs: u64) -> bool {
+        let Some(mut conn) = self.redis_conn.clone() else {
+            return false;
+        };
+        let key = format!("aegis:attest:nonce:{}", nonce);
+        conn.set_ex::<_, _, ()>(&key, "1", ttl_secs.clamp(30, 600))
+            .await
+            .is_ok()
+    }
+
+    /// Atomically consumes a single-use attestation nonce (GETDEL) to block replay attacks.
+    pub async fn consume_attestation_nonce(&self, nonce: &str) -> Option<bool> {
+        let mut conn = self.redis_conn.clone()?;
+        let key = format!("aegis:attest:nonce:{}", nonce);
+        let existed: Option<String> = redis::cmd("GETDEL")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .ok()?;
+        Some(existed.is_some())
+    }
+
+    /// Enforces strictly increasing Apple App Attest sign counter per key_id in Host Redis.
+    pub async fn advance_ios_attest_counter(&self, key_id: &str, new_counter: u64) -> Option<bool> {
+        let mut conn = self.redis_conn.clone()?;
+        let key = format!("aegis:attest:ios:counter:{}", key_id);
+        let prev: u64 = conn.get::<_, Option<u64>>(&key).await.ok()?.unwrap_or(0);
+        if new_counter <= prev {
+            return Some(false);
+        }
+        let _: Result<(), _> = conn.set_ex(&key, new_counter, 86400 * 30).await;
+        Some(true)
     }
 
     /// Optional GET response cache lookup in Host Redis.
