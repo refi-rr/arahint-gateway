@@ -103,6 +103,7 @@ impl HostDatastores {
                 t.slug AS tenant_slug,
                 s.slug AS service_slug,
                 s.context_path AS path_prefix,
+                s.upstream_base_url,
                 s.upstream_pool_json,
                 s.load_balancer_algo,
                 s.rate_limit_rpm,
@@ -173,6 +174,7 @@ impl HostDatastores {
                 tenant_slug: row.try_get("tenant_slug").unwrap_or_default(),
                 service_slug: row.try_get("service_slug").unwrap_or_default(),
                 path_prefix: row.try_get("path_prefix").unwrap_or_default(),
+                upstream_base_url: row.try_get("upstream_base_url").unwrap_or_default(),
                 upstream_pool,
                 load_balancer: row
                     .try_get("load_balancer_algo")
@@ -182,7 +184,11 @@ impl HostDatastores {
                     .try_get("converter_mode")
                     .unwrap_or_else(|_| "passthrough".to_string()),
                 oauth_required: row.try_get("oauth_required").unwrap_or(true),
-                mesh_mtls_spiffe: row.try_get("mesh_mtls_spiffe").ok(),
+                mesh_mtls_spiffe: row
+                    .try_get::<Option<String>, _>("mesh_mtls_spiffe")
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty()),
                 kill_switch_enabled: row.try_get("kill_switch_enabled").unwrap_or(false),
                 kill_switch_retry_after_sec: row.try_get::<i32, _>("kill_switch_retry_after_sec").unwrap_or(120) as u32,
                 rate_limit_key_strategy: row

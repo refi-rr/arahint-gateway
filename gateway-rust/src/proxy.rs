@@ -57,6 +57,8 @@ pub struct RouteRule {
     pub tenant_slug: String,
     pub service_slug: String,
     pub path_prefix: String,
+    #[serde(default)]
+    pub upstream_base_url: String,
     pub upstream_pool: Vec<String>,
     pub load_balancer: String,
     pub rate_limit_rpm: isize,
@@ -136,6 +138,88 @@ impl GatewayRuntimeConfig {
             .ok()
             .and_then(|raw| serde_yaml::from_str(&raw).ok())
             .unwrap_or_default()
+    }
+}
+
+/// Resolves an upstream pool entry + upstream_base_url into (host:port, use_tls, sni_host).
+/// Uses TLS only when the entry or upstream_base_url explicitly specifies https://.
+fn resolve_upstream_target(entry: &str, upstream_base_url: &str) -> (String, bool, String) {
+    let trimmed = entry.trim();
+    let base_trimmed = upstream_base_url.trim();
+    let (scheme_https, without_scheme) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (false, rest)
+    } else if base_trimmed.starts_with("https://") {
+        (true, trimmed)
+    } else {
+        (false, trimmed)
+    };
+
+    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+    let (host_part, addr) = if authority.contains(':') {
+        let host = authority
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(authority);
+        (host.to_string(), authority.to_string())
+    } else {
+        let default_port = if scheme_https { 443 } else { 80 };
+        (authority.to_string(), format!("{}:{}", authority, default_port))
+    };
+
+    (addr, scheme_https, host_part)
+}
+
+fn extract_base_path(upstream_base_url: &str) -> String {
+    let trimmed = upstream_base_url.trim().trim_end_matches('/');
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    match after_scheme.find('/') {
+        Some(idx) => {
+            let p = after_scheme[idx..].trim_end_matches('/');
+            if p.is_empty() {
+                String::new()
+            } else {
+                p.to_string()
+            }
+        }
+        None => String::new(),
+    }
+}
+
+/// Strips the gateway context_path prefix from an incoming path while preserving leading slash.
+fn strip_context_prefix(full_path: &str, context_prefix: &str, upstream_base_url: &str) -> String {
+    let clean_prefix = context_prefix.trim_end_matches('/');
+    let stripped = if clean_prefix.is_empty() || clean_prefix == "/" {
+        if full_path.starts_with('/') {
+            full_path.to_string()
+        } else {
+            format!("/{}", full_path)
+        }
+    } else if let Some(rest) = full_path.strip_prefix(clean_prefix) {
+        if rest.is_empty() {
+            "/".to_string()
+        } else if rest.starts_with('/') {
+            rest.to_string()
+        } else {
+            format!("/{}", rest)
+        }
+    } else if full_path.starts_with('/') {
+        full_path.to_string()
+    } else {
+        format!("/{}", full_path)
+    };
+
+    let base_path = extract_base_path(upstream_base_url);
+    if base_path.is_empty() {
+        stripped
+    } else if stripped == "/" {
+        base_path
+    } else {
+        format!("{}{}", base_path, stripped)
     }
 }
 
@@ -1071,10 +1155,12 @@ impl ProxyHttp for AegisGatewayProxy {
             self.metrics.inc_circuit_open();
         }
         *idx = idx.wrapping_add(1);
-        ctx.selected_upstream = chosen.clone();
 
-        let use_tls = route.mesh_mtls_spiffe.is_some();
-        let mut peer = Box::new(HttpPeer::new(chosen.as_str(), use_tls, route.service_slug.clone()));
+        let (upstream_addr, use_tls, sni_host) =
+            resolve_upstream_target(&chosen, &route.upstream_base_url);
+        ctx.selected_upstream = upstream_addr.clone();
+
+        let mut peer = Box::new(HttpPeer::new(upstream_addr.as_str(), use_tls, sni_host));
         peer.options.connection_timeout = Some(Duration::from_millis(route.connect_timeout_ms));
         peer.options.read_timeout = Some(Duration::from_millis(route.read_timeout_ms));
         peer.options.write_timeout = Some(Duration::from_millis(route.write_timeout_ms));
@@ -1100,6 +1186,23 @@ impl ProxyHttp for AegisGatewayProxy {
         }
 
         if let Some(route) = &ctx.matched_route {
+            // Strip gateway context_path prefix so upstream receives its real relative endpoint path
+            let stripped_path = strip_context_prefix(
+                upstream_request.uri.path(),
+                &route.path_prefix,
+                &route.upstream_base_url,
+            );
+            let rewritten_uri_str = match upstream_request.uri.query() {
+                Some(q) if !q.is_empty() => format!("{}?{}", stripped_path, q),
+                _ => stripped_path,
+            };
+            if let Ok(rewritten_uri) = rewritten_uri_str.parse::<http::Uri>() {
+                upstream_request.set_uri(rewritten_uri);
+            }
+            if !ctx.selected_upstream.is_empty() {
+                let _ = upstream_request.insert_header("Host", ctx.selected_upstream.as_str());
+            }
+
             let internal_sig = sign_internal_identity_context(
                 &self.internal_signing_secret,
                 &route.tenant_slug,
@@ -1324,7 +1427,16 @@ impl ProxyHttp for AegisGatewayProxy {
         Ok(None)
     }
 
-    async fn logging(&self, _session: &mut Session, _e: Option<&pingora_core::Error>, ctx: &mut Self::CTX) {
+    async fn logging(&self, session: &mut Session, e: Option<&pingora_core::Error>, ctx: &mut Self::CTX) {
+        let effective_status = if let Some(resp) = session.response_written() {
+            resp.status.as_u16()
+        } else if e.is_some() {
+            502
+        } else {
+            ctx.response_status
+        };
+        ctx.response_status = effective_status;
+
         let (service_id, tenant, template, scrub) = match &ctx.matched_route {
             Some(r) => (
                 r.service_id.clone(),
@@ -1334,7 +1446,7 @@ impl ProxyHttp for AegisGatewayProxy {
             ),
             None => (None, "unknown".to_string(), "/unmatched".to_string(), true),
         };
-        self.metrics.observe_request(&tenant, &template, ctx.response_status);
+        self.metrics.observe_request(&tenant, &template, effective_status);
         self.audit_logger.enqueue(
             AccessLogRecord {
                 trace_id: ctx.trace_id.clone(),
@@ -1343,7 +1455,7 @@ impl ProxyHttp for AegisGatewayProxy {
                 route_template: template,
                 method: ctx.method.clone(),
                 path: ctx.normalized_path.clone(),
-                status: ctx.response_status,
+                status: effective_status,
                 latency_ms: ctx.started_at.elapsed().as_millis() as u64,
                 upstream: ctx.selected_upstream.clone(),
                 entrypoint: "HTTP Proxy".to_string(),
