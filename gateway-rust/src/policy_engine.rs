@@ -65,11 +65,61 @@ pub fn parse_policy_flows(raw: &Value) -> Vec<PolicyFlow> {
     serde_json::from_value::<Vec<PolicyFlow>>(raw.clone()).unwrap_or_default()
 }
 
+fn parse_string_or_list(val: Option<&Value>) -> Vec<String> {
+    match val {
+        Some(Value::String(s)) => parse_name_list(s),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .flat_map(parse_name_list)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Parses cors_json supporting both the dashboard UI format (allowOrigin/allowHeaders strings,
+/// maxAgeSeconds) and the array format (allowOrigins/allowHeaders arrays, maxAgeSec).
 pub fn parse_cors_policy(raw: &Value) -> Option<CorsPolicy> {
-    if !raw.is_object() || raw.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+    let obj = raw.as_object()?;
+    if obj.is_empty() {
         return None;
     }
-    serde_json::from_value::<CorsPolicy>(raw.clone()).ok()
+
+    let enabled = obj
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut allow_origins = parse_string_or_list(obj.get("allowOrigins"));
+    if allow_origins.is_empty() {
+        allow_origins = parse_string_or_list(obj.get("allowOrigin"));
+    }
+
+    let allow_methods = parse_string_or_list(obj.get("allowMethods"));
+    let allow_headers = parse_string_or_list(obj.get("allowHeaders"));
+    let expose_headers = parse_string_or_list(obj.get("exposeHeaders"));
+
+    let allow_credentials = obj
+        .get("allowCredentials")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let max_age_sec = obj
+        .get("maxAgeSec")
+        .or_else(|| obj.get("maxAgeSeconds"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+
+    Some(CorsPolicy {
+        enabled,
+        allow_origins,
+        allow_methods,
+        allow_headers,
+        expose_headers,
+        allow_credentials,
+        max_age_sec,
+    })
 }
 
 /// Evaluates CORS origin safely (blocks wildcard "*" when allowCredentials is true).
@@ -77,7 +127,9 @@ pub fn evaluate_cors_origin(policy: &CorsPolicy, origin: Option<&str>) -> Option
     if !policy.enabled {
         return None;
     }
-    let req_origin = origin.map(str::trim).filter(|s| !s.is_empty());
+    let req_origin = origin
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty());
     if policy.allow_origins.is_empty() {
         return if policy.allow_credentials {
             req_origin.map(str::to_string)
@@ -99,8 +151,9 @@ pub fn evaluate_cors_origin(policy: &CorsPolicy, origin: Option<&str>) -> Option
     policy
         .allow_origins
         .iter()
-        .find(|o| o.trim().eq_ignore_ascii_case(candidate))
-        .map(|o| o.trim().to_string())
+        .map(|o| o.trim().trim_end_matches('/'))
+        .find(|o| !o.is_empty() && o.eq_ignore_ascii_case(candidate))
+        .map(str::to_string)
 }
 
 /// Matches enabled Policy Studio flows for the incoming relative path and HTTP method.
@@ -519,5 +572,32 @@ mod tests {
         let parsed: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["status"], "OK");
         assert_eq!(parsed["amount"], 100);
+    }
+
+    #[test]
+    fn parse_cors_policy_accepts_dashboard_shape() {
+        let raw = serde_json::json!({
+            "enabled": true,
+            "allowOrigin": "https://lms.arahint.id/, https://app.arahint.id",
+            "allowMethods": ["GET", "POST", "OPTIONS"],
+            "allowHeaders": "Authorization, Content-Type, X-Idempotency-Key",
+            "allowCredentials": true,
+            "maxAgeSeconds": 86400
+        });
+        let policy = parse_cors_policy(&raw).expect("dashboard cors_json should parse");
+        assert!(policy.enabled);
+        assert_eq!(
+            policy.allow_origins,
+            vec!["https://lms.arahint.id/", "https://app.arahint.id"]
+        );
+        assert_eq!(
+            policy.allow_headers,
+            vec!["Authorization", "Content-Type", "X-Idempotency-Key"]
+        );
+        assert_eq!(policy.max_age_sec, 86400);
+        assert_eq!(
+            evaluate_cors_origin(&policy, Some("https://lms.arahint.id")).as_deref(),
+            Some("https://lms.arahint.id")
+        );
     }
 }

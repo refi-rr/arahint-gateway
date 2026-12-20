@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use base64::Engine;
@@ -238,7 +239,10 @@ pub struct ProxyContext {
     pub attested_platform: Option<String>,
     pub response_status: u16,
     pub request_origin: Option<String>,
+    pub matched_cors: Option<CorsPolicy>,
     pub applied_policies: Vec<String>,
+    pub verified_client_dn: Option<String>,
+    pub verified_client_fp: Option<String>,
 }
 
 pub struct AegisGatewayProxy {
@@ -257,6 +261,7 @@ pub struct AegisGatewayProxy {
     oauth_hs256_secret: Option<Vec<u8>>,
     oauth_issuer: String,
     oauth_audience: Option<String>,
+    mtls_proxy_secret: Option<Vec<u8>>,
 }
 
 impl AegisGatewayProxy {
@@ -292,6 +297,10 @@ impl AegisGatewayProxy {
         let oauth_audience = std::env::var("AEGIS_JWT_AUDIENCE")
             .ok()
             .filter(|v| !v.trim().is_empty());
+        let mtls_proxy_secret = std::env::var("AEGIS_MTLS_PROXY_SECRET")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(String::into_bytes);
 
         Self {
             config,
@@ -309,6 +318,7 @@ impl AegisGatewayProxy {
             oauth_hs256_secret,
             oauth_issuer,
             oauth_audience,
+            mtls_proxy_secret,
         }
     }
 
@@ -336,6 +346,15 @@ impl AegisGatewayProxy {
         resp.insert_header("Content-Type", "application/problem+json; charset=utf-8")?;
         resp.insert_header("X-Request-Id", ctx.trace_id.as_str())?;
         resp.insert_header("Content-Length", body.len().to_string())?;
+        if let Some(ref cors) = ctx.matched_cors {
+            if let Some(allow_origin) = evaluate_cors_origin(cors, ctx.request_origin.as_deref()) {
+                resp.insert_header("Access-Control-Allow-Origin", allow_origin)?;
+                resp.insert_header("Vary", "Origin")?;
+                if cors.allow_credentials {
+                    resp.insert_header("Access-Control-Allow-Credentials", "true")?;
+                }
+            }
+        }
         for (k, v) in extra_headers {
             resp.insert_header(*k, v.as_str())?;
         }
@@ -365,7 +384,10 @@ impl ProxyHttp for AegisGatewayProxy {
             attested_platform: None,
             response_status: 200,
             request_origin: None,
+            matched_cors: None,
             applied_policies: Vec::new(),
+            verified_client_dn: None,
+            verified_client_fp: None,
         }
     }
 
@@ -668,12 +690,14 @@ impl ProxyHttp for AegisGatewayProxy {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         ctx.request_origin = req_origin.clone();
+        ctx.matched_cors = route.cors_policy.clone();
 
         if ctx.method == "OPTIONS" {
             if let Some(ref cors) = route.cors_policy {
                 if let Some(allow_origin) = evaluate_cors_origin(cors, req_origin.as_deref()) {
                     let mut resp = ResponseHeader::build(204, None)?;
                     resp.insert_header("Access-Control-Allow-Origin", allow_origin)?;
+                    resp.insert_header("Vary", "Origin")?;
                     if !cors.allow_methods.is_empty() {
                         resp.insert_header("Access-Control-Allow-Methods", cors.allow_methods.join(", "))?;
                     }
@@ -694,7 +718,7 @@ impl ProxyHttp for AegisGatewayProxy {
         }
 
         // Snapshot request headers into owned values before any mutable session calls (send_problem)
-        let (xff_owned, cl_owned, auth_hdr, api_key_hdr, hmac_sig_owned, hmac_ts_owned, idem_key_owned, play_token, play_pkg, ios_assertion, ios_key_id, ios_bundle, ios_challenge, ios_counter) = {
+        let (xff_owned, cl_owned, auth_hdr, api_key_hdr, hmac_sig_owned, hmac_ts_owned, idem_key_owned, play_token, play_pkg, ios_assertion, ios_key_id, ios_bundle, ios_challenge, ios_counter, mtls_proxy_secret_hdr, client_cert_verify_hdr, client_cert_dn_hdr, client_cert_fp_hdr) = {
             let h = &session.req_header().headers;
             let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
             (
@@ -712,8 +736,48 @@ impl ProxyHttp for AegisGatewayProxy {
                 get("x-ios-bundle-id"),
                 get("x-apple-app-attest-challenge"),
                 get("x-apple-app-attest-counter"),
+                get("x-aegis-proxy-secret"),
+                get("x-client-cert-verify"),
+                get("x-client-cert-dn"),
+                get("x-client-cert-fingerprint"),
             )
         };
+
+        // Stage 2b: Client <-> Gateway mTLS Enforcement (verified by Nginx edge TLS terminator)
+        // Only enforced when AEGIS_MTLS_PROXY_SECRET is configured so existing routes do not suffer
+        // accidental 403 outages before Nginx adds ssl_verify_client + X-Aegis-Proxy-Secret.
+        if route.mesh_mtls_spiffe.is_some() {
+            if let Some(expected_secret) = self.mtls_proxy_secret.as_deref() {
+                let provided_secret = mtls_proxy_secret_hdr.as_deref().unwrap_or("").as_bytes();
+                let secret_ok = provided_secret.len() == expected_secret.len()
+                    && bool::from(provided_secret.ct_eq(expected_secret));
+                let cert_ok = client_cert_verify_hdr
+                    .as_deref()
+                    .map(|v| v.trim().eq_ignore_ascii_case("SUCCESS"))
+                    .unwrap_or(false);
+                if !secret_ok || !cert_ok {
+                    return self
+                        .send_problem(
+                            session,
+                            ctx,
+                            403,
+                            "client-mtls-required",
+                            "Client Certificate Required",
+                            "Valid Client-to-Gateway mTLS certificate verified by edge proxy is required",
+                            &[],
+                        )
+                        .await;
+                }
+                ctx.verified_client_dn = client_cert_dn_hdr.filter(|s| !s.trim().is_empty());
+                ctx.verified_client_fp = client_cert_fp_hdr.filter(|s| !s.trim().is_empty());
+                ctx.applied_policies.push("req:client-mtls".to_string());
+            } else {
+                tracing::debug!(
+                    route = %route.path_prefix,
+                    "Client mTLS toggle is ON, but AEGIS_MTLS_PROXY_SECRET is not set yet; skipping edge header enforcement"
+                );
+            }
+        }
 
         // Stage 3: Emergency Kill-Switch / Maintenance Mode
         if route.kill_switch_enabled {
@@ -1173,7 +1237,7 @@ impl ProxyHttp for AegisGatewayProxy {
         upstream_request: &mut RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        // Header Sanitization: strip untrusted client-supplied identity headers before re-injecting verified claims
+        // Header Sanitization: strip untrusted client-supplied identity & edge mTLS headers before re-injecting verified claims
         for spoofable in [
             "x-tenant-id",
             "x-aegis-tenant",
@@ -1181,6 +1245,12 @@ impl ProxyHttp for AegisGatewayProxy {
             "x-aegis-internal-sig",
             "x-aegis-app-attested",
             "x-forwarded-user",
+            "x-aegis-proxy-secret",
+            "x-client-cert-verify",
+            "x-client-cert-dn",
+            "x-client-cert-fingerprint",
+            "x-verified-client-cert-dn",
+            "x-verified-client-cert-fingerprint",
         ] {
             upstream_request.remove_header(spoofable);
         }
@@ -1219,6 +1289,12 @@ impl ProxyHttp for AegisGatewayProxy {
             }
             if let Some(spiffe) = &route.mesh_mtls_spiffe {
                 upstream_request.insert_header("X-Forwarded-Client-Cert", spiffe.as_str())?;
+            }
+            if let Some(dn) = &ctx.verified_client_dn {
+                upstream_request.insert_header("X-Verified-Client-Cert-DN", dn.as_str())?;
+            }
+            if let Some(fp) = &ctx.verified_client_fp {
+                upstream_request.insert_header("X-Verified-Client-Cert-Fingerprint", fp.as_str())?;
             }
             // Safe retry hint logged/propagated for downstream diagnostics
             if is_retry_safe(&ctx.method, upstream_request.headers.contains_key("idempotency-key")) {
@@ -1316,6 +1392,7 @@ impl ProxyHttp for AegisGatewayProxy {
             if let Some(ref cors) = route.cors_policy {
                 if let Some(allow_origin) = evaluate_cors_origin(cors, ctx.request_origin.as_deref()) {
                     upstream_response.insert_header("Access-Control-Allow-Origin", allow_origin)?;
+                    upstream_response.insert_header("Vary", "Origin")?;
                     if !cors.expose_headers.is_empty() {
                         upstream_response.insert_header("Access-Control-Expose-Headers", cors.expose_headers.join(", "))?;
                     }

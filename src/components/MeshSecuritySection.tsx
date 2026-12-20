@@ -362,7 +362,7 @@ export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
                   Arahint Gateway Pingora
                 </text>
                 <text x="325" y="109" textAnchor="middle" fontSize="9.5" fill="#93c5fd">
-                  {activeMeshSvc.meshMtlsEnabled ? 'SPIFFE mTLS Enforced' : 'Plain Upstream HTTP'}
+                  {activeMeshSvc.meshMtlsEnabled ? 'Client mTLS (Edge)' : 'One-Way TLS 1.3'}
                 </text>
                 <text x="325" y="124" textAnchor="middle" fontSize="9" fill="#cbd5e1">
                   OAuth2: {activeMeshSvc.oauthRequired ? 'Required' : 'Optional'}
@@ -393,31 +393,47 @@ export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
 
             {/* Mesh Controls */}
             <div className="lg:col-span-5 space-y-4">
-              <div className="flex items-center justify-between py-2 border-b border-slate-200 dark:border-slate-800">
-                <div>
-                  <p className="text-xs font-medium text-slate-900 dark:text-slate-100">
-                    Backend Mutual TLS (mTLS)
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 font-mono truncate max-w-[240px]">
-                    Verify backend server certificate for {activeMeshSvc.slug}
-                  </p>
+              <div className="space-y-2.5 py-2 border-b border-slate-200 dark:border-slate-800">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-slate-900 dark:text-slate-100">
+                      Client &harr; Gateway mTLS (Edge)
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Enforce client certificate verified by Nginx proxy for {activeMeshSvc.slug}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!isAdmin}
+                    onClick={() =>
+                      onUpdateServiceMesh(activeMeshSvc.id, {
+                        meshMtlsEnabled: !activeMeshSvc.meshMtlsEnabled,
+                      })
+                    }
+                    className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors shrink-0 disabled:opacity-60 disabled:cursor-not-allowed ${
+                      activeMeshSvc.meshMtlsEnabled
+                        ? 'border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/30'
+                        : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    {activeMeshSvc.meshMtlsEnabled ? 'Enabled' : 'Disabled'}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  disabled={!isAdmin}
-                  onClick={() =>
-                    onUpdateServiceMesh(activeMeshSvc.id, {
-                      meshMtlsEnabled: !activeMeshSvc.meshMtlsEnabled,
-                    })
-                  }
-                  className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
-                    activeMeshSvc.meshMtlsEnabled
-                      ? 'border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/30'
-                      : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400'
-                  }`}
-                >
-                  {activeMeshSvc.meshMtlsEnabled ? 'Enforced' : 'Disabled'}
-                </button>
+                {activeMeshSvc.meshMtlsEnabled && (
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1.5">
+                    <p className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                      Aktifkan di <code className="font-mono">nginx-ui</code> + set{' '}
+                      <code className="font-mono">AEGIS_MTLS_PROXY_SECRET</code> di <code className="font-mono">.env</code> BE:
+                    </p>
+                    <pre className="text-[10.5px] leading-relaxed font-mono text-slate-800 dark:text-slate-200 overflow-x-auto">{`ssl_client_certificate /etc/nginx/certs/client-ca.pem;
+ssl_verify_client optional; # atau "on" untuk wajib semua client
+proxy_set_header X-Aegis-Proxy-Secret "<SAME_SECRET>";
+proxy_set_header X-Client-Cert-Verify $ssl_client_verify;
+proxy_set_header X-Client-Cert-DN $ssl_client_s_dn;
+proxy_set_header X-Client-Cert-Fingerprint $ssl_client_fingerprint;`}</pre>
+                  </div>
+                )}
               </div>
 
               <div className="flex items-center justify-between py-2 border-b border-slate-200 dark:border-slate-800">
