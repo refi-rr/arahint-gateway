@@ -409,6 +409,9 @@ export interface GatewayExecutionTrace {
   responseHeaders: Record<string, string>;
   responseBody: string;
   executedAt: string;
+  isFromGateway?: boolean;
+  rateLimitObserved?: boolean;
+  diagnosticMessage?: string | null;
 }
 
 export interface HostInfraConfig {

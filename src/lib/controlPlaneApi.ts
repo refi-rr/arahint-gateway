@@ -609,6 +609,28 @@ export async function pgExecutePortalRequest(
   });
 }
 
+export interface GatewayHealthProbeItem {
+  reachable: boolean;
+  status: number | null;
+  latencyMs: number;
+  fromGateway: boolean;
+  serverBanner: string | null;
+  error: string | null;
+}
+
+export interface GatewayHealthProbeResponse {
+  dataPlane: GatewayHealthProbeItem;
+  admin: GatewayHealthProbeItem;
+  gatewayDataPlaneUrl: string;
+  checkedAt: string;
+}
+
+export async function fetchGatewayHealth(user: User): Promise<GatewayHealthProbeResponse> {
+  return apiRequest<GatewayHealthProbeResponse>(user, '/api/system/gateway-health', {
+    method: 'GET',
+  });
+}
+
 export async function pgCreateBroadcastMessage(
   user: User,
   draft: Omit<BroadcastMessage, 'id' | 'sentAt'>

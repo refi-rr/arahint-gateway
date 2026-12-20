@@ -739,6 +739,61 @@ async function startServer() {
     });
   });
 
+  // SSRF-safe live gateway health probe strictly targeting server-configured URLs only
+  app.get('/api/system/gateway-health', requireAuth, async (_req: AuthedRequest, res) => {
+    const probeTarget = async (url: string) => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 2500);
+      const started = Date.now();
+      try {
+        const resp = await fetch(url, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: ctrl.signal,
+        });
+        const latencyMs = Date.now() - started;
+        const bodySnippet = (await resp.text().catch(() => '')).slice(0, 600);
+        const serverHeader = resp.headers.get('server') || '';
+        const hasAegisHeader = Array.from(resp.headers.keys()).some((k) =>
+          k.toLowerCase().startsWith('x-aegis-')
+        );
+        const nginxBannerMatch = bodySnippet.match(/\b(nginx\/[\d.]+)\b/i);
+        const serverBanner = serverHeader || (nginxBannerMatch ? nginxBannerMatch[1] : null);
+        return {
+          reachable: resp.ok,
+          status: resp.status,
+          latencyMs,
+          fromGateway: hasAegisHeader || (resp.ok && !/nginx/i.test(serverBanner || '')),
+          serverBanner,
+          error: resp.ok ? null : `HTTP ${resp.status}${serverBanner ? ` (${serverBanner})` : ''}`,
+        };
+      } catch (err) {
+        return {
+          reachable: false,
+          status: null,
+          latencyMs: Date.now() - started,
+          fromGateway: false,
+          serverBanner: null,
+          error: err instanceof Error && err.name === 'AbortError' ? 'timeout (2.5s)' : 'unreachable',
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const [dataPlane, admin] = await Promise.all([
+      probeTarget(`${gatewayDataPlaneUrl}/healthz`),
+      probeTarget(`${gatewayAdminUrl}/readyz`),
+    ]);
+
+    res.json({
+      dataPlane,
+      admin,
+      gatewayDataPlaneUrl,
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
   // Protected PostgreSQL Single Source of Truth API routes (auth checked before DB availability)
   app.get('/api/workspace', requireAuth, requirePostgres, async (req: AuthedRequest, res) => {
     const pool = pgPool!;

@@ -510,7 +510,11 @@ if (!oauthJwtSecretConfigured) {
     "[aegisgate-cp] AEGIS_JWT_HS256_SECRET not configured (or <16 chars). Using ephemeral in-memory key; tokens signed here will NOT match Rust Pingora until both share the same secret."
   );
 }
-var oauthJwtIssuer = stripOuterQuotes(process.env.AEGIS_JWT_ISSUER || gatewayPublicUrl);
+var rawOauthIssuer = stripOuterQuotes(process.env.AEGIS_JWT_ISSUER || gatewayPublicUrl).replace(
+  /\/+$/,
+  ""
+);
+var oauthJwtIssuer = /^https?:\/\//i.test(rawOauthIssuer) ? rawOauthIssuer : gatewayPublicUrl;
 var oauthJwtAudience = stripOuterQuotes(process.env.AEGIS_JWT_AUDIENCE || "");
 var hasPostgresConfig = databaseUrl.length > 0 && /^postgres(ql)?:\/\//i.test(databaseUrl);
 var pgPool = null;
@@ -1101,6 +1105,57 @@ async function startServer() {
       mode: pgLive ? "postgres" : "firestore",
       pg: pgLive,
       redis: redisReady
+    });
+  });
+  app.get("/api/system/gateway-health", requireAuth, async (_req, res) => {
+    const probeTarget = async (url) => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 2500);
+      const started = Date.now();
+      try {
+        const resp = await fetch(url, {
+          method: "GET",
+          redirect: "manual",
+          signal: ctrl.signal
+        });
+        const latencyMs = Date.now() - started;
+        const bodySnippet = (await resp.text().catch(() => "")).slice(0, 600);
+        const serverHeader = resp.headers.get("server") || "";
+        const hasAegisHeader = Array.from(resp.headers.keys()).some(
+          (k) => k.toLowerCase().startsWith("x-aegis-")
+        );
+        const nginxBannerMatch = bodySnippet.match(/\b(nginx\/[\d.]+)\b/i);
+        const serverBanner = serverHeader || (nginxBannerMatch ? nginxBannerMatch[1] : null);
+        return {
+          reachable: resp.ok,
+          status: resp.status,
+          latencyMs,
+          fromGateway: hasAegisHeader || resp.ok && !/nginx/i.test(serverBanner || ""),
+          serverBanner,
+          error: resp.ok ? null : `HTTP ${resp.status}${serverBanner ? ` (${serverBanner})` : ""}`
+        };
+      } catch (err) {
+        return {
+          reachable: false,
+          status: null,
+          latencyMs: Date.now() - started,
+          fromGateway: false,
+          serverBanner: null,
+          error: err instanceof Error && err.name === "AbortError" ? "timeout (2.5s)" : "unreachable"
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const [dataPlane, admin] = await Promise.all([
+      probeTarget(`${gatewayDataPlaneUrl}/healthz`),
+      probeTarget(`${gatewayAdminUrl}/readyz`)
+    ]);
+    res.json({
+      dataPlane,
+      admin,
+      gatewayDataPlaneUrl,
+      checkedAt: (/* @__PURE__ */ new Date()).toISOString()
     });
   });
   app.get("/api/workspace", requireAuth, requirePostgres, async (req, res) => {

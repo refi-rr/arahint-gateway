@@ -1475,9 +1475,9 @@ function GatewayWorkspace() {
           {primaryRailBody(false)}
         </aside>
 
-        {/* Desktop Contextual Inner API Rail */}
+        {/* Desktop Contextual Inner API Rail (xl+ so tablets/foldables retain generous workspace) */}
         {showApiSubRail && (
-          <aside className="hidden lg:block w-56 shrink-0 sticky top-14 h-[calc(100vh-3.5rem)]">
+          <aside className="hidden xl:block w-56 shrink-0 sticky top-14 h-[calc(100vh-3.5rem)]">
             {apiInnerRailBody(false)}
           </aside>
         )}
@@ -1507,9 +1507,9 @@ function GatewayWorkspace() {
 
         {/* Right Content Canvas */}
         <main className="flex-1 min-w-0 flex flex-col">
-          {/* Mobile Contextual API Bar (when editing an API on small viewports) */}
+          {/* Mobile & Tablet Contextual API Bar (when inner rail collapses below xl) */}
           {showApiSubRail && activeApi && (
-            <div className="lg:hidden bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="xl:hidden bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
                   {activeApi.name}
@@ -1639,9 +1639,10 @@ function GatewayWorkspace() {
           )}
 
           {/* Main Routed Workspace */}
-          <div className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1320px] w-full mx-auto">
+          <div className="flex-1 p-4 sm:p-6 xl:p-8 max-w-[1320px] w-full mx-auto min-w-0">
             <AnimatePresence mode="wait">
               <motion.div
+                className="min-w-0"
                 key={`${primarySection}-${apiCatalogMode ? 'catalog' : apiSubSection}-${activeApi?.id || 'none'}`}
                 initial={{ opacity: 0, y: 5 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -1777,6 +1778,8 @@ function GatewayWorkspace() {
                             <TrafficControlSection
                               role={role}
                               activeTenantId={activeApi.tenantId}
+                              storageMode={storageMode}
+                              firebaseUser={firebaseUser}
                               services={[activeApi]}
                               onUpdateServicePolicy={handleUpdateServicePolicy}
                               onToggleNodeHealth={handleToggleNodeHealth}

@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { User } from 'firebase/auth';
-import { Check, Copy, FileText, KeyRound, Play, Shield, Terminal, Trash2 } from 'lucide-react';
+import { AlertTriangle, Check, Copy, FileText, KeyRound, Play, Shield, Terminal, Trash2 } from 'lucide-react';
 import { IntegrationMarkdownModal } from './IntegrationMarkdownModal';
 import {
   ApiSubscriptionRecord,
+  fetchGatewayHealth,
+  GatewayHealthProbeResponse,
   pgCreateSubscription,
   pgExecutePortalRequest,
   pgListSubscriptions,
@@ -26,6 +28,7 @@ import {
   generateCodeSnippet,
   selectUpstreamNode,
 } from '../utils/gatewayEngine';
+import { diagnoseLiveGatewayResponse } from '../utils/liveGatewayDiagnostics';
 
 interface InteractiveDocsPortalProps {
   role: UserRole;
@@ -104,12 +107,31 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
   const [lbSeq, setLbSeq] = useState(0);
   const [trace, setTrace] = useState<GatewayExecutionTrace | null>(null);
   const [lastTargetUrl, setLastTargetUrl] = useState<string | null>(null);
+  const [gatewayHealth, setGatewayHealth] = useState<GatewayHealthProbeResponse | null>(null);
 
   const activeSubscription = selectedService ? subscriptions[selectedService.id] : undefined;
 
   useEffect(() => {
     setExecMode(canUseLiveGateway ? 'live' : 'dryrun');
   }, [canUseLiveGateway]);
+
+  useEffect(() => {
+    if (!canUseLiveGateway || !firebaseUser) {
+      setGatewayHealth(null);
+      return;
+    }
+    let cancelled = false;
+    fetchGatewayHealth(firebaseUser)
+      .then((res) => {
+        if (!cancelled) setGatewayHealth(res);
+      })
+      .catch(() => {
+        if (!cancelled) setGatewayHealth(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canUseLiveGateway, firebaseUser]);
 
   useEffect(() => {
     if (!canUseLiveGateway || !firebaseUser || !selectedService) {
@@ -307,16 +329,23 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
           body: ['POST', 'PUT', 'PATCH'].includes(selectedRoute.method) ? bodyDraft : undefined,
         });
         setLastTargetUrl(liveRes.targetUrl);
-        const policiesHeader = liveRes.headers['x-aegis-policies'] || '';
+        const diagnosis = diagnoseLiveGatewayResponse(
+          liveRes.status,
+          liveRes.headers,
+          liveRes.body
+        );
         setTrace({
           status: liveRes.status,
           statusText: liveRes.statusText,
           latencyMs: liveRes.latencyMs,
-          selectedNode: liveRes.headers['x-aegis-upstream'] || 'rust-pingora',
-          pqcHandshake: liveRes.headers['x-aegis-crypto'] || 'TLSv1.3 / X25519MLKEM768',
-          mtlsIdentity: policiesHeader ? `policies: ${policiesHeader}` : 'live-gateway',
-          rateLimitRemaining: Number(liveRes.headers['x-ratelimit-remaining'] ?? selectedService.rateLimitRpm),
+          selectedNode: diagnosis.nodeLabel,
+          pqcHandshake: diagnosis.pqcLabel,
+          mtlsIdentity: diagnosis.meshLabel,
+          rateLimitRemaining: diagnosis.rateLimitRemaining ?? 0,
           rateLimitTotal: selectedService.rateLimitRpm,
+          rateLimitObserved: diagnosis.rateLimitObserved,
+          isFromGateway: diagnosis.isFromGateway,
+          diagnosticMessage: diagnosis.diagnosticMessage,
           converterApplied: selectedService.converterMode,
           responseContentType: liveRes.headers['content-type'] || 'application/json',
           responseHeaders: liveRes.headers,
@@ -329,10 +358,14 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
           statusText: 'Bad Gateway',
           latencyMs: 0,
           selectedNode: 'unreachable',
-          pqcHandshake: 'n/a',
+          pqcHandshake: 'n/a (request failed)',
           mtlsIdentity: 'live-error',
-          rateLimitRemaining: selectedService.rateLimitRpm,
+          rateLimitRemaining: 0,
           rateLimitTotal: selectedService.rateLimitRpm,
+          rateLimitObserved: false,
+          isFromGateway: false,
+          diagnosticMessage:
+            err instanceof Error ? err.message : 'Unable to reach live gateway.',
           converterApplied: selectedService.converterMode,
           responseContentType: 'application/json',
           responseHeaders: {},
@@ -544,12 +577,12 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
   return (
     <div className="space-y-6">
       {/* Portal Header Bar */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-6 py-4 flex flex-wrap items-center justify-between gap-4">
-        <div>
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-5 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+        <div className="min-w-0">
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
             Interactive API Documentation — {tenant?.name || 'No Tenant Provisioned'}
           </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
             Auto-generated from uploaded <code className="font-mono">openapi.json</code> specifications
             {tenant ? (
               <>
@@ -563,6 +596,19 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {gatewayHealth && (
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono rounded-md border ${
+                gatewayHealth.dataPlane.reachable
+                  ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                  : 'border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
+              }`}
+            >
+              {gatewayHealth.dataPlane.reachable
+                ? `Gateway UP (${gatewayHealth.dataPlane.latencyMs}ms)`
+                : `Gateway DOWN (${gatewayHealth.dataPlane.error || 'unreachable'})`}
+            </span>
+          )}
           {selectedService && tenant && (
             <button
               type="button"
@@ -612,13 +658,13 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
           {/* Left Column: Auto-Generated Endpoint Tree */}
-          <aside className="lg:col-span-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <aside className="xl:col-span-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden min-w-0">
             <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
               Published Services &amp; Endpoints
             </div>
-            <div className="divide-y divide-slate-200 dark:divide-slate-800">
+            <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-[380px] xl:max-h-none overflow-y-auto">
               {tenantServices.map((svc) => (
                 <div key={svc.id} className="p-3 space-y-1.5">
                   <div className="px-2 flex items-baseline justify-between gap-2">
@@ -636,11 +682,12 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
                         <button
                           key={rt.id}
                           type="button"
+                          title={rt.upstreamPath}
                           onClick={() => {
                             setSelectedServiceId(svc.id);
                             setSelectedRouteId(rt.id);
                           }}
-                          className={`w-full text-left px-2.5 py-2 rounded-lg transition-colors flex items-center gap-2.5 ${
+                          className={`w-full text-left px-2.5 py-2 rounded-lg transition-colors flex items-center gap-2.5 min-w-0 ${
                             active
                               ? 'bg-blue-50 dark:bg-blue-950/40 text-slate-900 dark:text-slate-100'
                               : 'hover:bg-slate-50 dark:hover:bg-slate-800/50 text-slate-700 dark:text-slate-300'
@@ -651,7 +698,7 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
                           >
                             {rt.method}
                           </span>
-                          <span className="text-xs font-mono truncate">{rt.upstreamPath}</span>
+                          <span className="text-xs font-mono break-all xl:truncate">{rt.upstreamPath}</span>
                         </button>
                       );
                     })}
@@ -663,7 +710,7 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
 
           {/* Right Column: Client Key Subscription + Interactive Runner & Code Snippets */}
           {selectedService && selectedRoute && (
-            <div className="lg:col-span-8 space-y-6 min-w-0">
+            <div className="xl:col-span-8 space-y-6 min-w-0">
               {/* Step 1: Client Plan Subscription & API Key Issuance */}
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -728,22 +775,22 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
                     </div>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-stretch">
                     {selectedService.plans.map((plan) => (
                       <div
                         key={plan.id}
-                        className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 flex flex-col justify-between gap-3"
+                        className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 flex flex-col gap-3 min-w-0 h-full"
                       >
-                        <div>
-                          <div className="flex items-center justify-between gap-2">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                               {plan.name}
                             </span>
-                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300">
+                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 shrink-0">
                               {plan.securityType}
                             </span>
                           </div>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
                             {plan.rateLimitRpm} rpm · {plan.quotaPerDay.toLocaleString()} req/day
                           </p>
                         </div>
@@ -752,14 +799,14 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
                             type="button"
                             disabled={issuingKey}
                             onClick={() => void handleSubscribePlan(plan)}
-                            className="w-full px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors disabled:opacity-50"
+                            className="mt-auto w-full px-3 py-2 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors disabled:opacity-50"
                           >
                             {issuingKey
                               ? 'Issuing Key…'
                               : `Subscribe & Issue ${plan.securityType === 'KEY_LESS' ? 'Access' : 'Key'}`}
                           </button>
                         ) : (
-                          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          <span className="mt-auto text-[11px] font-medium text-slate-500 dark:text-slate-400">
                             Read-only preview (key issuance restricted to admins)
                           </span>
                         )}
@@ -801,26 +848,26 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
               </div>
 
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-                <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 space-y-2">
-                  <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                      <span className={`font-mono text-sm font-semibold shrink-0 ${METHOD_COLOR[selectedRoute.method]}`}>
+                <div className="px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 space-y-3">
+                  <div className="flex flex-col gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <span className={`font-mono text-xs sm:text-sm font-semibold shrink-0 pt-0.5 ${METHOD_COLOR[selectedRoute.method]}`}>
                         {selectedRoute.method}
                       </span>
                       <code
                         title={resolvedGatewayPath}
-                        className="text-xs sm:text-sm font-mono text-slate-900 dark:text-slate-100 truncate"
+                        className="text-xs sm:text-sm font-mono text-slate-900 dark:text-slate-100 break-all leading-snug"
                       >
                         {resolvedGatewayPath}
                       </code>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 bg-slate-50 dark:bg-slate-950 text-[11px]">
                         <button
                           type="button"
                           disabled={!canUseLiveGateway}
                           onClick={() => setExecMode('live')}
-                          className={`px-2 py-1 rounded-md font-medium transition-colors disabled:opacity-40 ${
+                          className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap disabled:opacity-40 ${
                             execMode === 'live'
                               ? 'bg-emerald-600 text-white'
                               : 'text-slate-600 dark:text-slate-400'
@@ -831,7 +878,7 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
                         <button
                           type="button"
                           onClick={() => setExecMode('dryrun')}
-                          className={`px-2 py-1 rounded-md font-medium transition-colors ${
+                          className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
                             execMode === 'dryrun'
                               ? 'bg-slate-700 text-white'
                               : 'text-slate-600 dark:text-slate-400'
@@ -851,20 +898,20 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
                       </button>
                     </div>
                   </div>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                     {selectedRoute.summary} · Mode:{' '}
                     <span className="font-medium text-slate-700 dark:text-slate-200">
                       {execMode === 'live' ? 'Live Rust Pingora Proxy' : 'Dry-Run Local Preview'}
                     </span>
-                    {lastTargetUrl && (
-                      <>
-                        {' '}· Target: <code className="font-mono break-all">{lastTargetUrl}</code>
-                      </>
-                    )}
                   </p>
+                  {lastTargetUrl && (
+                    <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] font-mono text-slate-600 dark:text-slate-400 break-all">
+                      Target: {lastTargetUrl}
+                    </div>
+                  )}
                 </div>
 
-                <div className="p-6 space-y-5">
+                <div className="p-5 sm:p-6 space-y-5">
                   {/* Auth Header */}
                   {(selectedService.oauthRequired || selectedRoute.requiresAuth) && (
                     <div>
@@ -961,7 +1008,7 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
                   {trace && (
                     <div
                       data-testid="docs-execution-trace"
-                      className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden"
+                      className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden min-w-0"
                     >
                       <div className="px-4 py-3 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums">
                         <span
@@ -975,19 +1022,30 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
                         >
                           HTTP {trace.status} {trace.statusText}
                         </span>
-                        <span className="text-slate-500 dark:text-slate-400">
-                          {trace.latencyMs}ms · Node: {trace.selectedNode} · Quota:{' '}
-                          {trace.rateLimitRemaining}/{trace.rateLimitTotal}
+                        <span className="text-slate-500 dark:text-slate-400 break-all">
+                          {trace.latencyMs}ms · Node: {trace.selectedNode}
+                          {trace.rateLimitObserved !== false && (
+                            <>
+                              {' '}· Quota: {trace.rateLimitRemaining}/{trace.rateLimitTotal}
+                            </>
+                          )}
                         </span>
                       </div>
 
-                      <div className="px-4 py-2.5 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-[11px] font-mono text-slate-600 dark:text-slate-400 flex flex-wrap gap-x-4 gap-y-1">
+                      {trace.diagnosticMessage && (
+                        <div className="px-4 py-3 bg-amber-50 dark:bg-amber-950/40 border-b border-amber-200 dark:border-amber-900/70 flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                          <span>{trace.diagnosticMessage}</span>
+                        </div>
+                      )}
+
+                      <div className="px-4 py-2.5 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-[11px] font-mono text-slate-600 dark:text-slate-400 flex flex-wrap gap-x-4 gap-y-1 break-all">
                         <span>PQC: {trace.pqcHandshake}</span>
                         <span>Mesh: {trace.mtlsIdentity}</span>
                         <span>Content-Type: {trace.responseContentType}</span>
                       </div>
 
-                      <pre className="p-4 text-xs font-mono bg-slate-950 text-slate-100 overflow-x-auto max-h-64">
+                      <pre className="p-4 text-xs font-mono bg-slate-950 text-slate-100 overflow-x-auto max-h-64 leading-relaxed">
                         {trace.responseBody}
                       </pre>
                     </div>
