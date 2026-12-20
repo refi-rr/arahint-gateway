@@ -386,20 +386,18 @@ export async function pgDeleteService(user: User, serviceId: string): Promise<vo
   });
 }
 
+export interface CreatedOAuthClientResponse {
+  client: OAuthClientRecord;
+  clientSecret: string;
+}
+
 export async function pgCreateOAuthClient(
   user: User,
-  client: OAuthClientRecord
-): Promise<OAuthClientRecord> {
-  return apiRequest<OAuthClientRecord>(user, '/api/oauth-clients', {
+  payload: { tenantId: string; name: string; grantTypes: string[]; scopes: string[] }
+): Promise<CreatedOAuthClientResponse> {
+  return apiRequest<CreatedOAuthClientResponse>(user, '/api/oauth-clients', {
     method: 'POST',
-    body: JSON.stringify({
-      tenantId: client.tenantId,
-      name: client.name,
-      clientIdPublic: client.clientIdPublic,
-      secretPrefix: client.secretPrefix,
-      grantTypes: client.grantTypes,
-      scopes: client.scopes,
-    }),
+    body: JSON.stringify(payload),
   });
 }
 
@@ -411,6 +409,204 @@ export async function pgRevokeOAuthClient(user: User, clientId: string): Promise
       method: 'PATCH',
     }
   );
+}
+
+export interface OAuthTokenExchangeResult {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  scope: string;
+  tenant_id: string;
+  jti: string;
+  jwt_secret_synced?: boolean;
+}
+
+export async function pgExchangeOAuthToken(params: {
+  clientId: string;
+  clientSecret: string;
+  scope?: string;
+}): Promise<OAuthTokenExchangeResult> {
+  const res = await fetch('/api/oauth/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({
+      grant_type: 'client_credentials',
+      client_id: params.clientId,
+      client_secret: params.clientSecret,
+      scope: params.scope || '',
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new Error(
+      String(data.error_description || data.error || `Token exchange failed (HTTP ${res.status})`)
+    );
+  }
+  return data as unknown as OAuthTokenExchangeResult;
+}
+
+export async function pgRevokeOAuthToken(
+  user: User,
+  payload: { targetType: 'jti' | 'sub'; identifier: string }
+): Promise<void> {
+  await apiRequest<{ ok: boolean }>(user, '/api/oauth/revoke', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface ApiSubscriptionRecord {
+  id: string;
+  planId: string;
+  planName: string;
+  securityType: 'KEY_LESS' | 'API_KEY' | 'OAUTH2' | 'JWT';
+  rateLimitRpm: number;
+  consumerName: string;
+  keyPrefix: string;
+  scopes: string[];
+  status: string;
+  createdAtIso: string;
+}
+
+export async function pgListSubscriptions(
+  user: User,
+  serviceId: string
+): Promise<ApiSubscriptionRecord[]> {
+  const data = await apiRequest<{ subscriptions: ApiSubscriptionRecord[] }>(
+    user,
+    `/api/services/${encodeURIComponent(serviceId)}/subscriptions`,
+    { method: 'GET' }
+  );
+  return Array.isArray(data.subscriptions) ? data.subscriptions : [];
+}
+
+export async function pgCreateSubscription(
+  user: User,
+  serviceId: string,
+  payload: {
+    consumerName?: string;
+    planName: string;
+    securityType: 'KEY_LESS' | 'API_KEY' | 'OAUTH2' | 'JWT';
+    rateLimitRpm: number;
+    quotaPerDay: number;
+  }
+): Promise<{ subscription: ApiSubscriptionRecord; apiKey: string }> {
+  return apiRequest<{ subscription: ApiSubscriptionRecord; apiKey: string }>(
+    user,
+    `/api/services/${encodeURIComponent(serviceId)}/subscriptions`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function pgRevokeSubscription(user: User, subscriptionId: string): Promise<void> {
+  await apiRequest<{ ok: boolean }>(
+    user,
+    `/api/subscriptions/${encodeURIComponent(subscriptionId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export interface AnalyticsOverviewPayload {
+  source: string;
+  gatewayReachable: boolean;
+  adminStatus: string;
+  configChecksum: string;
+  totals: {
+    totalRequests: number;
+    ok2xx: number;
+    err4xx: number;
+    err5xx: number;
+    avgLatencyMs: number;
+    p95LatencyMs: number;
+  };
+  prometheus: {
+    requests: Array<{ tenant: string; routeTemplate: string; status: number; count: number }>;
+    totalRequests: number;
+    rateLimitedTotal: number;
+    circuitOpenTotal: number;
+    droppedLogsTotal: number;
+  };
+  paths: Array<{
+    routeTemplate: string;
+    method: string;
+    hits: number;
+    avgLatencyMs: number;
+    errors: number;
+  }>;
+  timeline: Array<{ bucket: string; hits: number; errors: number }>;
+}
+
+export async function pgFetchAnalyticsOverview(
+  user: User,
+  serviceId?: string
+): Promise<AnalyticsOverviewPayload> {
+  const qs = serviceId ? `?serviceId=${encodeURIComponent(serviceId)}` : '';
+  return apiRequest<AnalyticsOverviewPayload>(user, `/api/analytics/overview${qs}`, {
+    method: 'GET',
+  });
+}
+
+export interface RealGatewayLogRow {
+  id: string;
+  traceId: string;
+  apiId: string;
+  tenantSlug: string;
+  routeTemplate: string;
+  method: string;
+  path: string;
+  status: number;
+  latencyMs: number;
+  upstreamNode: string;
+  entrypoint: string;
+  pqcCipher: string;
+  detail: string;
+  timestamp: string;
+  createdAtIso: string;
+}
+
+export async function pgFetchAnalyticsLogs(
+  user: User,
+  params: { serviceId?: string; status?: 'all' | '2xx' | '4xx' | '5xx'; q?: string; limit?: number }
+): Promise<RealGatewayLogRow[]> {
+  const search = new URLSearchParams();
+  if (params.serviceId) search.set('serviceId', params.serviceId);
+  if (params.status && params.status !== 'all') search.set('status', params.status);
+  if (params.q) search.set('q', params.q);
+  if (params.limit) search.set('limit', String(params.limit));
+  const qs = search.toString() ? `?${search.toString()}` : '';
+  const data = await apiRequest<{ logs: RealGatewayLogRow[] }>(user, `/api/analytics/logs${qs}`, {
+    method: 'GET',
+  });
+  return Array.isArray(data.logs) ? data.logs : [];
+}
+
+export interface PortalLiveExecuteResponse {
+  live: boolean;
+  status: number;
+  statusText: string;
+  latencyMs: number;
+  targetUrl: string;
+  headers: Record<string, string>;
+  body: string;
+}
+
+export async function pgExecutePortalRequest(
+  user: User,
+  payload: {
+    serviceId: string;
+    method: string;
+    path: string;
+    headers: Record<string, string>;
+    body?: string;
+  }
+): Promise<PortalLiveExecuteResponse> {
+  return apiRequest<PortalLiveExecuteResponse>(user, '/api/portal/execute', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function pgCreateBroadcastMessage(

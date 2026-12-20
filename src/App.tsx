@@ -896,16 +896,38 @@ function GatewayWorkspace() {
     }
   };
 
-  const handleCreateOAuthClient = async (client: OAuthClientRecord) => {
-    if (!isAdmin || !firebaseUser) return;
+  const handleCreateOAuthClient = async (payload: {
+    tenantId: string;
+    name: string;
+    grantTypes: string[];
+    scopes: string[];
+  }): Promise<{ client: OAuthClientRecord; clientSecret?: string } | null> => {
+    if (!isAdmin || !firebaseUser) return null;
     try {
       let savedClient: OAuthClientRecord;
+      let returnedSecret: string | undefined;
       if (storageMode === 'postgres') {
-        savedClient = await pgCreateOAuthClient(firebaseUser, client);
+        const res = await pgCreateOAuthClient(firebaseUser, payload);
+        savedClient = res.client;
+        returnedSecret = res.clientSecret;
       } else {
+        const randBytes = new Uint8Array(12);
+        window.crypto.getRandomValues(randBytes);
+        const randHex = Array.from(randBytes)
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+        returnedSecret = `ag_sec_${randHex}`;
         savedClient = {
-          ...client,
+          id: `oauth_${Date.now().toString(36)}`,
+          tenantId: payload.tenantId,
           ownerUid: firebaseUser.uid,
+          name: payload.name,
+          clientIdPublic: `ag_cli_${randHex.slice(0, 10)}`,
+          secretPrefix: returnedSecret.slice(0, 12),
+          grantTypes: payload.grantTypes,
+          scopes: payload.scopes,
+          status: 'active',
+          createdAtIso: new Date().toISOString(),
         };
         await saveOAuthClientToFirestore(savedClient, firebaseUser);
       }
@@ -918,12 +940,14 @@ function GatewayWorkspace() {
         storageMode !== 'postgres'
       );
       flashNotice(`Issued OAuth2 client "${savedClient.name}".`);
+      return { client: savedClient, clientSecret: returnedSecret };
     } catch (err) {
       flashError(
         storageMode === 'postgres'
-          ? extractControlPlaneError(err, `Failed to save OAuth2 client "${client.name}"`)
-          : extractUserFacingFirestoreError(err, `Failed to save OAuth2 client "${client.name}"`)
+          ? extractControlPlaneError(err, `Failed to save OAuth2 client "${payload.name}"`)
+          : extractUserFacingFirestoreError(err, `Failed to save OAuth2 client "${payload.name}"`)
       );
+      return null;
     }
   };
 
@@ -1759,6 +1783,9 @@ function GatewayWorkspace() {
                             />
                             <MeshSecuritySection
                               role={role}
+                              storageMode={storageMode}
+                              firebaseUser={firebaseUser}
+                              gatewayBaseUrl={gatewayBaseUrl}
                               tenants={tenants}
                               activeTenantId={activeApi.tenantId}
                               services={[activeApi]}
@@ -1801,6 +1828,8 @@ function GatewayWorkspace() {
                         {apiSubSection === 'portal_docs' && (
                           <InteractiveDocsPortal
                             role={role}
+                            storageMode={storageMode}
+                            firebaseUser={firebaseUser}
                             tenants={tenants}
                             activeTenantId={activeApi.tenantId}
                             services={services}
@@ -1824,6 +1853,8 @@ function GatewayWorkspace() {
                             api={activeApi}
                             logs={gatewayLogs}
                             auditEvents={auditEvents}
+                            storageMode={storageMode}
+                            firebaseUser={firebaseUser}
                             readOnly={!isAdmin}
                             onUpdateApi={handleUpdateApi}
                             onRollbackRevision={handleRollbackRevision}
@@ -1835,6 +1866,9 @@ function GatewayWorkspace() {
                     {primarySection === 'applications' && (
                       <MeshSecuritySection
                         role={role}
+                        storageMode={storageMode}
+                        firebaseUser={firebaseUser}
+                        gatewayBaseUrl={gatewayBaseUrl}
                         tenants={tenants}
                         activeTenantId={activeTenantId}
                         services={services}
@@ -1885,6 +1919,8 @@ function GatewayWorkspace() {
                     {primarySection === 'developer_portal' && (
                       <InteractiveDocsPortal
                         role={role}
+                        storageMode={storageMode}
+                        firebaseUser={firebaseUser}
                         tenants={tenants}
                         activeTenantId={activeTenantId}
                         services={services}

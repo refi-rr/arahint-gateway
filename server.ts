@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { NextFunction, Request, Response } from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
@@ -19,6 +20,14 @@ import {
   stripOuterQuotes,
   validateTenantInput,
 } from './src/utils/controlPlanePayload';
+import {
+  buildSafeGatewayTargetUrl,
+  hashApiKeySha256,
+  hashOAuthSecret,
+  parsePrometheusMetrics,
+  signJwtHs256,
+  verifyOAuthSecret,
+} from './src/utils/realRuntimeHelpers';
 
 interface FirebaseAppletConfig {
   projectId?: string;
@@ -55,6 +64,35 @@ const rawGatewayPublicUrl = stripOuterQuotes(
 const gatewayPublicUrl = /^https?:\/\//i.test(rawGatewayPublicUrl)
   ? rawGatewayPublicUrl
   : 'https://api-gateway.arahint.id';
+const rawGatewayDataPlaneUrl = stripOuterQuotes(
+  process.env.GATEWAY_DATA_PLANE_URL || gatewayPublicUrl
+).replace(/\/+$/, '');
+const gatewayDataPlaneUrl = /^https?:\/\//i.test(rawGatewayDataPlaneUrl)
+  ? rawGatewayDataPlaneUrl
+  : gatewayPublicUrl;
+const rawGatewayAdminUrl = stripOuterQuotes(
+  process.env.GATEWAY_ADMIN_URL || 'http://host.docker.internal:8132'
+).replace(/\/+$/, '');
+const gatewayAdminUrl = /^https?:\/\//i.test(rawGatewayAdminUrl)
+  ? rawGatewayAdminUrl
+  : 'http://host.docker.internal:8132';
+
+const configuredJwtSecret = stripOuterQuotes(process.env.AEGIS_JWT_HS256_SECRET || '');
+const oauthJwtSecretConfigured = configuredJwtSecret.length >= 16;
+const oauthJwtSecretBytes: Buffer = oauthJwtSecretConfigured
+  ? Buffer.from(configuredJwtSecret, 'utf8')
+  : crypto.randomBytes(32);
+if (!oauthJwtSecretConfigured) {
+  console.warn(
+    '[aegisgate-cp] AEGIS_JWT_HS256_SECRET not configured (or <16 chars). Using ephemeral in-memory key; tokens signed here will NOT match Rust Pingora until both share the same secret.'
+  );
+}
+const rawOauthIssuer = stripOuterQuotes(process.env.AEGIS_JWT_ISSUER || gatewayPublicUrl).replace(
+  /\/+$/,
+  ''
+);
+const oauthJwtIssuer = /^https?:\/\//i.test(rawOauthIssuer) ? rawOauthIssuer : gatewayPublicUrl;
+const oauthJwtAudience = stripOuterQuotes(process.env.AEGIS_JWT_AUDIENCE || '');
 
 const hasPostgresConfig = databaseUrl.length > 0 && /^postgres(ql)?:\/\//i.test(databaseUrl);
 let pgPool: Pool | null = null;
@@ -166,12 +204,63 @@ CREATE TABLE IF NOT EXISTS control_plane_oauth_clients (
     name             TEXT NOT NULL,
     client_id_public TEXT NOT NULL UNIQUE,
     secret_prefix    TEXT NOT NULL,
+    secret_hash      TEXT NOT NULL DEFAULT '',
     grant_types      TEXT[] NOT NULL DEFAULT ARRAY['client_credentials'],
     scopes           TEXT[] NOT NULL DEFAULT ARRAY['api:read'],
     status           TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE control_plane_oauth_clients
+    ADD COLUMN IF NOT EXISTS secret_hash TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS api_plans (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    service_id      UUID NOT NULL REFERENCES api_services(id) ON DELETE CASCADE,
+    name            TEXT NOT NULL,
+    security_type   TEXT NOT NULL CHECK (security_type IN ('KEY_LESS', 'API_KEY', 'OAUTH2', 'JWT')),
+    rate_limit_rpm  INTEGER NOT NULL DEFAULT 300,
+    quota_per_day   INTEGER NOT NULL DEFAULT 50000,
+    validation_mode TEXT NOT NULL DEFAULT 'AUTO',
+    status          TEXT NOT NULL DEFAULT 'PUBLISHED',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS api_subscriptions (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    plan_id         UUID NOT NULL REFERENCES api_plans(id) ON DELETE CASCADE,
+    tenant_id       UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    consumer_name   TEXT NOT NULL,
+    key_prefix      TEXT NOT NULL,
+    api_key_sha256  TEXT NOT NULL UNIQUE,
+    scopes          TEXT[] NOT NULL DEFAULT '{}',
+    status          TEXT NOT NULL DEFAULT 'ACTIVE',
+    expires_at      TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS gateway_access_logs (
+    id              BIGSERIAL PRIMARY KEY,
+    trace_id        TEXT NOT NULL,
+    service_id      UUID REFERENCES api_services(id) ON DELETE SET NULL,
+    tenant_slug     TEXT NOT NULL DEFAULT 'unknown',
+    route_template  TEXT NOT NULL DEFAULT '/',
+    method          TEXT NOT NULL,
+    path            TEXT NOT NULL,
+    status          INTEGER NOT NULL,
+    latency_ms      INTEGER NOT NULL DEFAULT 0,
+    upstream        TEXT NOT NULL DEFAULT '',
+    entrypoint      TEXT NOT NULL DEFAULT 'HTTP Proxy',
+    pqc_cipher      TEXT NOT NULL DEFAULT 'X25519MLKEM768',
+    detail_scrubbed TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_access_logs_created_at
+    ON gateway_access_logs (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_access_logs_service_created
+    ON gateway_access_logs (service_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS control_plane_broadcast_messages (
     id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -201,6 +290,9 @@ async function ensureSchemaReady(): Promise<boolean> {
            to_regclass('public.gateway_audit_events') IS NULL OR
            to_regclass('public.control_plane_admins') IS NULL OR
            to_regclass('public.control_plane_oauth_clients') IS NULL OR
+           to_regclass('public.api_plans') IS NULL OR
+           to_regclass('public.api_subscriptions') IS NULL OR
+           to_regclass('public.gateway_access_logs') IS NULL OR
            to_regclass('public.control_plane_broadcast_messages') IS NULL
          ) AS missing`
       );
@@ -208,10 +300,12 @@ async function ensureSchemaReady(): Promise<boolean> {
         `SELECT COUNT(*)::text AS cnt
          FROM information_schema.columns
          WHERE table_schema = 'public'
-           AND table_name = 'api_services'
-           AND column_name IN ('description', 'rate_limit_burst', 'pqc_cipher_suite', 'routes_json', 'owner_uid', 'ui_config_json')`
+           AND (
+             (table_name = 'api_services' AND column_name IN ('description', 'rate_limit_burst', 'pqc_cipher_suite', 'routes_json', 'owner_uid', 'ui_config_json'))
+             OR (table_name = 'control_plane_oauth_clients' AND column_name = 'secret_hash')
+           )`
       );
-      if (!existing.rows[0]?.missing && Number(colCheck.rows[0]?.cnt || '0') === 6) {
+      if (!existing.rows[0]?.missing && Number(colCheck.rows[0]?.cnt || '0') === 7) {
         pgSchemaReady = true;
         lastPgError = null;
         console.log('[aegisgate-cp] PostgreSQL schema already present (Single Source of Truth active)');
@@ -1158,25 +1252,41 @@ async function startServer() {
     const body = (req.body || {}) as Record<string, unknown>;
     const tenantId = typeof body.tenantId === 'string' ? body.tenantId.trim() : '';
     const name = typeof body.name === 'string' ? body.name.trim().slice(0, 100) : '';
-    const clientIdPublic = typeof body.clientIdPublic === 'string' ? body.clientIdPublic.trim().slice(0, 80) : '';
-    const secretPrefix = typeof body.secretPrefix === 'string' ? body.secretPrefix.trim().slice(0, 24) : '';
-    if (!isValidUuid(tenantId) || !name || !clientIdPublic || !secretPrefix) {
-      res.status(400).json({ error: 'Valid tenantId, name, clientIdPublic, and secretPrefix are required.' });
+    if (!isValidUuid(tenantId) || !name) {
+      res.status(400).json({ error: 'Valid tenantId and name are required.' });
       return;
     }
+    const clientIdPublic = `ag_cli_${crypto.randomBytes(10).toString('hex')}`;
+    const rawSecret = `ag_sec_${crypto.randomBytes(20).toString('hex')}`;
+    const secretPrefix = rawSecret.slice(0, 12);
+    const hashed = hashOAuthSecret(rawSecret);
+
     const grantTypes = Array.isArray(body.grantTypes)
       ? body.grantTypes.filter((g): g is string => typeof g === 'string').slice(0, 4)
       : ['client_credentials'];
     const scopes = Array.isArray(body.scopes)
-      ? body.scopes.filter((s): s is string => typeof s === 'string').slice(0, 12)
+      ? body.scopes
+          .filter((s): s is string => typeof s === 'string')
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, 12)
       : ['api:read'];
 
     try {
       const insertRes = await pgPool!.query(
-        `INSERT INTO control_plane_oauth_clients (tenant_id, owner_uid, name, client_id_public, secret_prefix, grant_types, scopes, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active')
+        `INSERT INTO control_plane_oauth_clients (tenant_id, owner_uid, name, client_id_public, secret_prefix, secret_hash, grant_types, scopes, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active')
          RETURNING *`,
-        [tenantId, req.decodedToken?.uid || '', name, clientIdPublic, secretPrefix, grantTypes, scopes]
+        [
+          tenantId,
+          req.decodedToken?.uid || '',
+          name,
+          clientIdPublic,
+          secretPrefix,
+          hashed.formatted,
+          grantTypes,
+          scopes,
+        ]
       );
       const r = insertRes.rows[0];
       await appendPgAudit({
@@ -1184,19 +1294,22 @@ async function startServer() {
         actor: req.decodedToken?.email || 'admin',
         eventType: 'OAUTH2_CLIENT_CREATED',
         category: 'SECURITY',
-        detail: `Issued OAuth2 client "${name}".`,
+        detail: `Issued OAuth2 client "${name}" with salted SHA-256 secret hash.`,
       });
       res.status(201).json({
-        id: String(r.id),
-        tenantId: String(r.tenant_id),
-        ownerUid: String(r.owner_uid),
-        name: String(r.name),
-        clientIdPublic: String(r.client_id_public),
-        secretPrefix: String(r.secret_prefix),
-        grantTypes: r.grant_types,
-        scopes: r.scopes,
-        status: r.status,
-        createdAtIso: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+        client: {
+          id: String(r.id),
+          tenantId: String(r.tenant_id),
+          ownerUid: String(r.owner_uid),
+          name: String(r.name),
+          clientIdPublic: String(r.client_id_public),
+          secretPrefix: String(r.secret_prefix),
+          grantTypes: r.grant_types,
+          scopes: r.scopes,
+          status: r.status,
+          createdAtIso: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+        },
+        clientSecret: rawSecret,
       });
     } catch {
       res.status(500).json({ error: 'Failed to create OAuth2 client in PostgreSQL.' });
@@ -1211,22 +1324,674 @@ async function startServer() {
     }
     try {
       const upd = await pgPool!.query(
-        `UPDATE control_plane_oauth_clients SET status = 'revoked', updated_at = NOW() WHERE id = $1 RETURNING id`,
+        `UPDATE control_plane_oauth_clients SET status = 'revoked', updated_at = NOW() WHERE id = $1 RETURNING id, client_id_public, tenant_id`,
         [id]
       );
       if (upd.rowCount === 0) {
         res.status(404).json({ error: 'OAuth2 client not found.' });
         return;
       }
+      const pubId = String(upd.rows[0].client_id_public);
+      if (redisClient && redisReady) {
+        await redisClient
+          .set(`aegis:revoked:sub:${pubId}`, '1', 'EX', 86400 * 30)
+          .catch(() => undefined);
+      }
       await appendPgAudit({
+        tenantId: String(upd.rows[0].tenant_id),
         actor: req.decodedToken?.email || 'admin',
         eventType: 'OAUTH2_CLIENT_REVOKED',
         category: 'SECURITY',
-        detail: `Revoked OAuth2 client ${id}.`,
+        detail: `Revoked OAuth2 client ${pubId} (and published Redis revocation flag).`,
+      });
+      res.json({ ok: true, revokedClientId: pubId });
+    } catch {
+      res.status(500).json({ error: 'Failed to revoke OAuth2 client.' });
+    }
+  });
+
+  // Real OAuth2 Authorization Server Metadata & Token Exchange (matches Rust /oauth/token)
+  app.get('/api/oauth/metadata', (_req, res) => {
+    res.json({
+      issuer: oauthJwtIssuer,
+      token_endpoint: `${gatewayPublicUrl}/oauth/token`,
+      control_plane_token_endpoint: '/api/oauth/token',
+      jwt_secret_configured: oauthJwtSecretConfigured,
+      grant_types_supported: ['client_credentials'],
+      token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post'],
+      algorithm: 'HS256',
+    });
+  });
+
+  app.post('/api/oauth/token', express.urlencoded({ extended: false }), async (req: Request, res: Response) => {
+    if (!pgPool || !pgReady || !pgSchemaReady) {
+      res.status(503).json({
+        error: 'server_unavailable',
+        error_description: 'PostgreSQL is not connected; OAuth2 token server requires PostgreSQL.',
+      });
+      return;
+    }
+
+    const authHeader = String(req.headers.authorization || '');
+    let clientId = '';
+    let clientSecret = '';
+    if (authHeader.startsWith('Basic ')) {
+      try {
+        const pair = Buffer.from(authHeader.slice(6).trim(), 'base64').toString('utf8');
+        const idx = pair.indexOf(':');
+        if (idx > 0) {
+          clientId = pair.slice(0, idx).trim();
+          clientSecret = pair.slice(idx + 1).trim();
+        }
+      } catch {
+        // invalid basic header
+      }
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const grantType = typeof body.grant_type === 'string' ? body.grant_type.trim() : '';
+    if (!clientId && typeof body.client_id === 'string') clientId = body.client_id.trim();
+    if (!clientSecret && typeof body.client_secret === 'string') clientSecret = body.client_secret.trim();
+    const requestedScope = typeof body.scope === 'string' ? body.scope.trim() : '';
+
+    if (grantType !== 'client_credentials') {
+      res.status(400).json({
+        error: 'unsupported_grant_type',
+        error_description: 'Only grant_type=client_credentials is supported.',
+      });
+      return;
+    }
+    if (!clientId || !clientSecret) {
+      res.status(401).json({
+        error: 'invalid_client',
+        error_description: 'Missing client_id or client_secret.',
+      });
+      return;
+    }
+
+    try {
+      const q = await pgPool.query(
+        `SELECT t.slug AS tenant_slug, c.scopes, c.name, c.secret_hash, c.status
+         FROM control_plane_oauth_clients c
+         INNER JOIN tenants t ON t.id = c.tenant_id
+         WHERE c.client_id_public = $1
+           AND c.status = 'active'
+           AND t.status = 'active'
+         LIMIT 1`,
+        [clientId]
+      );
+      if (q.rowCount === 0) {
+        res.status(401).json({
+          error: 'invalid_client',
+          error_description: 'Invalid or revoked OAuth2 client credentials.',
+        });
+        return;
+      }
+      const row = q.rows[0];
+      const storedHash = String(row.secret_hash || '');
+      if (!verifyOAuthSecret(clientSecret, storedHash)) {
+        res.status(401).json({
+          error: 'invalid_client',
+          error_description: 'Invalid client credentials.',
+        });
+        return;
+      }
+
+      const allowedScopes: string[] = Array.isArray(row.scopes)
+        ? row.scopes.map((s: unknown) => String(s))
+        : [];
+      let grantedScopes = allowedScopes;
+      if (requestedScope) {
+        const reqList = requestedScope.split(/\s+/).filter(Boolean);
+        for (const s of reqList) {
+          if (!allowedScopes.includes(s)) {
+            res.status(400).json({
+              error: 'invalid_scope',
+              error_description: `Requested scope "${s}" exceeds registered client scopes.`,
+            });
+            return;
+          }
+        }
+        grantedScopes = reqList;
+      }
+
+      const nowTs = Math.floor(Date.now() / 1000);
+      const expiresIn = 3600;
+      const jti = crypto.randomUUID();
+      const tenantSlug = String(row.tenant_slug);
+      const scopeStr = grantedScopes.join(' ');
+      const claims: Record<string, unknown> = {
+        sub: clientId,
+        jti,
+        tenant_id: tenantSlug,
+        scope: scopeStr,
+        iss: oauthJwtIssuer,
+        iat: nowTs,
+        exp: nowTs + expiresIn,
+      };
+      if (oauthJwtAudience) {
+        claims.aud = oauthJwtAudience;
+      }
+
+      const accessToken = signJwtHs256(claims, oauthJwtSecretBytes);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Pragma', 'no-cache');
+      res.json({
+        access_token: accessToken,
+        token_type: 'Bearer',
+        expires_in: expiresIn,
+        scope: scopeStr,
+        tenant_id: tenantSlug,
+        jti,
+        jwt_secret_synced: oauthJwtSecretConfigured,
+      });
+    } catch {
+      res.status(500).json({ error: 'server_error', error_description: 'Token exchange failed.' });
+    }
+  });
+
+  app.post('/api/oauth/revoke', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const targetType = body.targetType === 'sub' ? 'sub' : 'jti';
+    const identifier = typeof body.identifier === 'string' ? body.identifier.trim().slice(0, 128) : '';
+    if (!identifier) {
+      res.status(400).json({ error: 'Identifier (jti or sub) is required.' });
+      return;
+    }
+    if (!redisClient || !redisReady) {
+      res.status(503).json({ error: 'Redis is not connected; token revocation list requires Redis.' });
+      return;
+    }
+    try {
+      const redisKey =
+        targetType === 'sub' ? `aegis:revoked:sub:${identifier}` : `aegis:revoked:jti:${identifier}`;
+      await redisClient.set(redisKey, '1', 'EX', 86400 * 30);
+      if (pgPool && pgReady && pgSchemaReady) {
+        await appendPgAudit({
+          actor: req.decodedToken?.email || 'admin',
+          eventType: 'TOKEN_REVOKED',
+          category: 'SECURITY',
+          detail: `Revoked ${targetType}=${identifier} in Redis.`,
+        });
+      }
+      res.json({ ok: true, key: redisKey });
+    } catch {
+      res.status(500).json({ error: 'Failed to revoke token in Redis.' });
+    }
+  });
+
+  // Real API Subscriptions (SHA-256 hashed API Keys verified by Rust Pingora)
+  app.get('/api/services/:id/subscriptions', requireAuth, requirePostgres, async (req: AuthedRequest, res) => {
+    const { id } = req.params;
+    if (!isValidUuid(id)) {
+      res.status(400).json({ error: 'Invalid service ID.' });
+      return;
+    }
+    try {
+      const q = await pgPool!.query(
+        `SELECT sub.id, sub.plan_id, sub.consumer_name, sub.key_prefix, sub.scopes, sub.status, sub.created_at,
+                p.name AS plan_name, p.security_type, p.rate_limit_rpm
+         FROM api_subscriptions sub
+         INNER JOIN api_plans p ON p.id = sub.plan_id
+         WHERE p.service_id = $1
+         ORDER BY sub.created_at DESC
+         LIMIT 50`,
+        [id]
+      );
+      res.json({
+        subscriptions: q.rows.map((r) => ({
+          id: String(r.id),
+          planId: String(r.plan_id),
+          planName: String(r.plan_name),
+          securityType: String(r.security_type),
+          rateLimitRpm: Number(r.rate_limit_rpm || 0),
+          consumerName: String(r.consumer_name),
+          keyPrefix: String(r.key_prefix),
+          scopes: Array.isArray(r.scopes) ? r.scopes : [],
+          status: String(r.status),
+          createdAtIso: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+        })),
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to load API subscriptions.' });
+    }
+  });
+
+  app.post('/api/services/:id/subscriptions', requireAuth, requireAdmin, requirePostgres, async (req: AuthedRequest, res) => {
+    const { id } = req.params;
+    if (!isValidUuid(id)) {
+      res.status(400).json({ error: 'Invalid service ID.' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const consumerName =
+      typeof body.consumerName === 'string' && body.consumerName.trim()
+        ? body.consumerName.trim().slice(0, 120)
+        : req.decodedToken?.email || 'portal-consumer';
+    const planName =
+      typeof body.planName === 'string' && body.planName.trim()
+        ? body.planName.trim().slice(0, 100)
+        : 'Standard API Key Plan';
+    const securityType =
+      body.securityType === 'KEY_LESS' ||
+      body.securityType === 'API_KEY' ||
+      body.securityType === 'OAUTH2' ||
+      body.securityType === 'JWT'
+        ? body.securityType
+        : 'API_KEY';
+    const rateLimitRpm = Number.isFinite(Number(body.rateLimitRpm))
+      ? Math.max(10, Math.min(100000, Math.round(Number(body.rateLimitRpm))))
+      : 300;
+    const quotaPerDay = Number.isFinite(Number(body.quotaPerDay))
+      ? Math.max(100, Math.min(10000000, Math.round(Number(body.quotaPerDay))))
+      : 50000;
+
+    const client = await pgPool!.connect();
+    try {
+      await client.query('BEGIN');
+      const svcRes = await client.query<{ tenant_id: string; name: string }>(
+        'SELECT tenant_id, name FROM api_services WHERE id = $1 LIMIT 1',
+        [id]
+      );
+      if (svcRes.rowCount === 0) {
+        await client.query('ROLLBACK');
+        res.status(404).json({ error: 'Service not found.' });
+        return;
+      }
+      const tenantId = String(svcRes.rows[0].tenant_id);
+
+      let planId: string;
+      const existingPlan = await client.query<{ id: string }>(
+        `SELECT id FROM api_plans WHERE service_id = $1 AND name = $2 LIMIT 1`,
+        [id, planName]
+      );
+      if (existingPlan.rowCount && existingPlan.rows[0]) {
+        planId = String(existingPlan.rows[0].id);
+      } else {
+        const insPlan = await client.query<{ id: string }>(
+          `INSERT INTO api_plans (service_id, name, security_type, rate_limit_rpm, quota_per_day, validation_mode, status)
+           VALUES ($1, $2, $3, $4, $5, 'AUTO', 'PUBLISHED')
+           RETURNING id`,
+          [id, planName, securityType, rateLimitRpm, quotaPerDay]
+        );
+        planId = String(insPlan.rows[0].id);
+      }
+
+      const rawApiKey = `ag_key_${crypto.randomBytes(20).toString('hex')}`;
+      const keyPrefix = rawApiKey.slice(0, 12);
+      const apiKeySha256 = hashApiKeySha256(rawApiKey);
+
+      const insSub = await client.query(
+        `INSERT INTO api_subscriptions (plan_id, tenant_id, consumer_name, key_prefix, api_key_sha256, scopes, status)
+         VALUES ($1, $2, $3, $4, $5, $6, 'ACTIVE')
+         RETURNING id, plan_id, consumer_name, key_prefix, scopes, status, created_at`,
+        [planId, tenantId, consumerName, keyPrefix, apiKeySha256, ['api:read']]
+      );
+      await client.query('COMMIT');
+
+      const r = insSub.rows[0];
+      await appendPgAudit({
+        tenantId,
+        serviceId: id,
+        actor: req.decodedToken?.email || 'admin',
+        eventType: 'API_KEY_ISSUED',
+        category: 'PLAN',
+        detail: `Issued SHA-256 API key (${keyPrefix}...) for plan "${planName}".`,
+      });
+
+      res.status(201).json({
+        subscription: {
+          id: String(r.id),
+          planId: String(r.plan_id),
+          planName,
+          securityType,
+          rateLimitRpm,
+          consumerName: String(r.consumer_name),
+          keyPrefix: String(r.key_prefix),
+          scopes: Array.isArray(r.scopes) ? r.scopes : [],
+          status: String(r.status),
+          createdAtIso: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+        },
+        apiKey: rawApiKey,
+      });
+    } catch {
+      await client.query('ROLLBACK').catch(() => undefined);
+      res.status(500).json({ error: 'Failed to issue API key subscription.' });
+    } finally {
+      client.release();
+    }
+  });
+
+  app.delete('/api/subscriptions/:id', requireAuth, requireAdmin, requirePostgres, async (req: AuthedRequest, res) => {
+    const { id } = req.params;
+    if (!isValidUuid(id)) {
+      res.status(400).json({ error: 'Invalid subscription ID.' });
+      return;
+    }
+    try {
+      const upd = await pgPool!.query<{ api_key_sha256: string; tenant_slug: string; tenant_id: string }>(
+        `UPDATE api_subscriptions sub
+         SET status = 'REVOKED'
+         FROM tenants t
+         WHERE sub.id = $1 AND t.id = sub.tenant_id
+         RETURNING sub.api_key_sha256, t.slug AS tenant_slug, sub.tenant_id`,
+        [id]
+      );
+      if (upd.rowCount === 0) {
+        res.status(404).json({ error: 'Subscription not found.' });
+        return;
+      }
+      const { api_key_sha256: keyHash, tenant_slug: tenantSlug, tenant_id: tenantId } = upd.rows[0];
+      if (redisClient && redisReady) {
+        await redisClient.del(`aegis:apikey:${tenantSlug}:${keyHash}`).catch(() => undefined);
+      }
+      await appendPgAudit({
+        tenantId,
+        actor: req.decodedToken?.email || 'admin',
+        eventType: 'API_KEY_REVOKED',
+        category: 'PLAN',
+        detail: `Revoked API key subscription ${id}.`,
       });
       res.json({ ok: true });
     } catch {
-      res.status(500).json({ error: 'Failed to revoke OAuth2 client.' });
+      res.status(500).json({ error: 'Failed to revoke subscription.' });
+    }
+  });
+
+  // Real Analytics & Prometheus Scrape from Rust Admin (:8132 / :9090) + PostgreSQL gateway_access_logs
+  app.get('/api/analytics/overview', requireAuth, requirePostgres, async (req: AuthedRequest, res) => {
+    const serviceIdParam = typeof req.query.serviceId === 'string' ? req.query.serviceId.trim() : '';
+    const filterServiceId = serviceIdParam && isValidUuid(serviceIdParam) ? serviceIdParam : null;
+
+    try {
+      const whereClause = filterServiceId ? 'WHERE service_id = $1' : '';
+      const params = filterServiceId ? [filterServiceId] : [];
+
+      const aggRes = await pgPool!.query(
+        `SELECT
+           COUNT(*)::int AS total_requests,
+           COUNT(*) FILTER (WHERE status >= 200 AND status < 300)::int AS ok_2xx,
+           COUNT(*) FILTER (WHERE status >= 400 AND status < 500)::int AS err_4xx,
+           COUNT(*) FILTER (WHERE status >= 500)::int AS err_5xx,
+           COALESCE(AVG(latency_ms), 0)::float AS avg_latency_ms,
+           COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY latency_ms), 0)::float AS p95_latency_ms
+         FROM gateway_access_logs
+         ${whereClause}`,
+        params
+      );
+
+      const pathRes = await pgPool!.query(
+        `SELECT
+           route_template,
+           method,
+           COUNT(*)::int AS hits,
+           COALESCE(AVG(latency_ms), 0)::int AS avg_latency_ms,
+           COUNT(*) FILTER (WHERE status >= 400)::int AS errors
+         FROM gateway_access_logs
+         ${whereClause}
+         GROUP BY route_template, method
+         ORDER BY hits DESC
+         LIMIT 20`,
+        params
+      );
+
+      const timelineRes = await pgPool!.query(
+        `SELECT
+           TO_CHAR(DATE_TRUNC('hour', created_at), 'HH24:00') AS bucket,
+           COUNT(*)::int AS hits,
+           COUNT(*) FILTER (WHERE status >= 400)::int AS errors
+         FROM gateway_access_logs
+         ${whereClause}
+         ${whereClause ? 'AND' : 'WHERE'} created_at >= NOW() - INTERVAL '24 hours'
+         GROUP BY DATE_TRUNC('hour', created_at)
+         ORDER BY DATE_TRUNC('hour', created_at) ASC`,
+        params
+      );
+
+      let gatewayReachable = false;
+      let prometheus = {
+        requests: [] as Array<{ tenant: string; routeTemplate: string; status: number; count: number }>,
+        totalRequests: 0,
+        rateLimitedTotal: 0,
+        circuitOpenTotal: 0,
+        droppedLogsTotal: 0,
+      };
+      let configChecksum = '';
+      let adminStatus = 'unreachable';
+
+      const fetchWithTimeout = async (url: string) => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 2000);
+        try {
+          return await fetch(url, { signal: ctrl.signal });
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
+      try {
+        const [metricsRes, readyRes, versionRes] = await Promise.all([
+          fetchWithTimeout(`${gatewayAdminUrl}/metrics`),
+          fetchWithTimeout(`${gatewayAdminUrl}/readyz`).catch(() => null),
+          fetchWithTimeout(`${gatewayAdminUrl}/config/version`).catch(() => null),
+        ]);
+        if (metricsRes.ok) {
+          const text = await metricsRes.text();
+          prometheus = parsePrometheusMetrics(text);
+          gatewayReachable = true;
+          adminStatus = readyRes && readyRes.ok ? 'ready' : 'degraded';
+        }
+        if (versionRes && versionRes.ok) {
+          const verJson = (await versionRes.json().catch(() => null)) as { checksum_sha256?: string; config_checksum?: string } | null;
+          configChecksum = String(verJson?.checksum_sha256 || verJson?.config_checksum || '');
+        }
+      } catch {
+        gatewayReachable = false;
+      }
+
+      const agg = aggRes.rows[0] || {};
+      res.json({
+        source: 'postgres+prometheus',
+        gatewayReachable,
+        adminStatus,
+        configChecksum,
+        totals: {
+          totalRequests: Number(agg.total_requests || 0),
+          ok2xx: Number(agg.ok_2xx || 0),
+          err4xx: Number(agg.err_4xx || 0),
+          err5xx: Number(agg.err_5xx || 0),
+          avgLatencyMs: Math.round(Number(agg.avg_latency_ms || 0)),
+          p95LatencyMs: Math.round(Number(agg.p95_latency_ms || 0)),
+        },
+        prometheus,
+        paths: pathRes.rows.map((r) => ({
+          routeTemplate: String(r.route_template),
+          method: String(r.method),
+          hits: Number(r.hits || 0),
+          avgLatencyMs: Number(r.avg_latency_ms || 0),
+          errors: Number(r.errors || 0),
+        })),
+        timeline: timelineRes.rows.map((r) => ({
+          bucket: String(r.bucket),
+          hits: Number(r.hits || 0),
+          errors: Number(r.errors || 0),
+        })),
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to load real gateway analytics.' });
+    }
+  });
+
+  app.get('/api/analytics/logs', requireAuth, requirePostgres, async (req: AuthedRequest, res) => {
+    const serviceIdParam = typeof req.query.serviceId === 'string' ? req.query.serviceId.trim() : '';
+    const statusGroup = typeof req.query.status === 'string' ? req.query.status.trim() : 'all';
+    const search = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 120) : '';
+    const rawLimit = Number(req.query.limit || 100);
+    const limit = Number.isFinite(rawLimit) ? Math.max(10, Math.min(250, Math.round(rawLimit))) : 100;
+
+    const conditions: string[] = [];
+    const values: unknown[] = [];
+
+    if (serviceIdParam && isValidUuid(serviceIdParam)) {
+      values.push(serviceIdParam);
+      conditions.push(`service_id = $${values.length}`);
+    }
+    if (statusGroup === '2xx') {
+      conditions.push(`status >= 200 AND status < 300`);
+    } else if (statusGroup === '4xx') {
+      conditions.push(`status >= 400 AND status < 500`);
+    } else if (statusGroup === '5xx') {
+      conditions.push(`status >= 500`);
+    }
+    if (search) {
+      values.push(`%${search}%`);
+      conditions.push(`(path ILIKE $${values.length} OR method ILIKE $${values.length} OR upstream ILIKE $${values.length} OR trace_id ILIKE $${values.length})`);
+    }
+    values.push(limit);
+    const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    try {
+      const q = await pgPool!.query(
+        `SELECT id, trace_id, service_id, tenant_slug, route_template, method, path, status, latency_ms, upstream, entrypoint, pqc_cipher, detail_scrubbed, created_at
+         FROM gateway_access_logs
+         ${whereSql}
+         ORDER BY created_at DESC
+         LIMIT $${values.length}`,
+        values
+      );
+      res.json({
+        logs: q.rows.map((r) => ({
+          id: String(r.id),
+          traceId: String(r.trace_id),
+          apiId: r.service_id ? String(r.service_id) : '',
+          tenantSlug: String(r.tenant_slug),
+          routeTemplate: String(r.route_template),
+          method: String(r.method),
+          path: String(r.path),
+          status: Number(r.status),
+          latencyMs: Number(r.latency_ms || 0),
+          upstreamNode: String(r.upstream || ''),
+          entrypoint: String(r.entrypoint || 'HTTP Proxy'),
+          pqcCipher: String(r.pqc_cipher || 'X25519MLKEM768'),
+          detail: String(r.detail_scrubbed || ''),
+          timestamp:
+            r.created_at instanceof Date ? r.created_at.toLocaleTimeString() : String(r.created_at),
+          createdAtIso:
+            r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+        })),
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to query gateway access logs.' });
+    }
+  });
+
+  // SSRF-safe Live Developer Portal Execution Proxy (forwards strictly to configured GATEWAY_DATA_PLANE_URL)
+  app.post('/api/portal/execute', requireAuth, requirePostgres, async (req: AuthedRequest, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const serviceId = typeof body.serviceId === 'string' ? body.serviceId.trim() : '';
+    const methodRaw = typeof body.method === 'string' ? body.method.toUpperCase() : 'GET';
+    const allowedMethods = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+    const relativePath = typeof body.path === 'string' ? body.path : '/';
+    const rawHeaders =
+      body.headers && typeof body.headers === 'object' && !Array.isArray(body.headers)
+        ? (body.headers as Record<string, unknown>)
+        : {};
+    const requestBody = typeof body.body === 'string' ? body.body : undefined;
+
+    if (!isValidUuid(serviceId)) {
+      res.status(400).json({ error: 'Valid serviceId is required.' });
+      return;
+    }
+    if (!allowedMethods.has(methodRaw)) {
+      res.status(400).json({ error: 'Unsupported HTTP method.' });
+      return;
+    }
+
+    try {
+      const svcRes = await pgPool!.query<{ context_path: string; slug: string }>(
+        'SELECT context_path, slug FROM api_services WHERE id = $1 LIMIT 1',
+        [serviceId]
+      );
+      if (svcRes.rowCount === 0) {
+        res.status(404).json({ error: 'API service not found.' });
+        return;
+      }
+      const contextPath = String(svcRes.rows[0].context_path || '');
+      let targetUrl: string;
+      try {
+        targetUrl = buildSafeGatewayTargetUrl(gatewayDataPlaneUrl, contextPath, relativePath);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid relative request path.',
+        });
+        return;
+      }
+
+      const allowHeaderNames = new Set([
+        'authorization',
+        'x-api-key',
+        'content-type',
+        'accept',
+        'idempotency-key',
+        'x-signature',
+        'x-timestamp',
+        'origin',
+        'x-request-id',
+      ]);
+      const fwdHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rawHeaders)) {
+        const lower = k.toLowerCase();
+        if (allowHeaderNames.has(lower) && typeof v === 'string' && !/[\r\n]/.test(v)) {
+          fwdHeaders[k] = v.slice(0, 4096);
+        }
+      }
+
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10000);
+      const started = Date.now();
+      try {
+        const upstreamRes = await fetch(targetUrl, {
+          method: methodRaw,
+          headers: fwdHeaders,
+          body:
+            methodRaw !== 'GET' && methodRaw !== 'DELETE' && methodRaw !== 'OPTIONS' && requestBody
+              ? requestBody
+              : undefined,
+          redirect: 'manual',
+          signal: ctrl.signal,
+        });
+        const latencyMs = Date.now() - started;
+        const text = await upstreamRes.text();
+        const respHeaders: Record<string, string> = {};
+        upstreamRes.headers.forEach((value, key) => {
+          respHeaders[key] = value;
+        });
+
+        res.json({
+          live: true,
+          status: upstreamRes.status,
+          statusText: upstreamRes.statusText || String(upstreamRes.status),
+          latencyMs,
+          targetUrl,
+          headers: respHeaders,
+          body: text.slice(0, 65536),
+        });
+      } catch (err) {
+        const latencyMs = Date.now() - started;
+        res.status(502).json({
+          live: true,
+          error:
+            err instanceof Error && err.name === 'AbortError'
+              ? `Gateway timeout after 10s calling ${targetUrl}`
+              : `Gateway unreachable at ${gatewayDataPlaneUrl}. Pastikan Rust data plane aktif dan dapat diakses dari container FE.`,
+          targetUrl,
+          latencyMs,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      res.status(500).json({ error: 'Failed to execute live portal request.' });
     }
   });
 

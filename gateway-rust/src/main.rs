@@ -1,3 +1,4 @@
+mod policy_engine;
 mod pqc_tls;
 mod proxy;
 mod resilience;
@@ -38,8 +39,8 @@ fn spawn_admin_and_hot_reload(
     lkg_path: String,
     snapshot_secret: Vec<u8>,
 ) {
-    // Background Task 0: Bounded Access Audit Log Drain Loop
-    rt.spawn(BoundedAuditLogger::drain_loop(audit_rx));
+    // Background Task 0: Bounded Access Audit Log Drain Loop (persists to Host PostgreSQL)
+    rt.spawn(BoundedAuditLogger::drain_loop(audit_rx, Arc::clone(&datastores)));
 
     // Background Task 1: Atomic Hot-Reload Poller from Host PostgreSQL + Signed LKG Snapshot
     let poll_cfg = Arc::clone(&shared_cfg);
@@ -106,6 +107,11 @@ fn spawn_admin_and_hot_reload(
                                         StatusCode::OK,
                                         "text/plain; version=0.0.4",
                                         m.render_prometheus(logger.dropped_count()),
+                                    ),
+                                    "/metrics/json" => (
+                                        StatusCode::OK,
+                                        "application/json",
+                                        m.render_json(logger.dropped_count()),
                                     ),
                                     _ => (StatusCode::NOT_FOUND, "application/json", r#"{"error":"not_found"}"#.to_string()),
                                 };

@@ -1,6 +1,15 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { User } from 'firebase/auth';
 import { Check, Copy, FileText, KeyRound, Play, Shield, Terminal, Trash2 } from 'lucide-react';
 import { IntegrationMarkdownModal } from './IntegrationMarkdownModal';
+import {
+  ApiSubscriptionRecord,
+  pgCreateSubscription,
+  pgExecutePortalRequest,
+  pgListSubscriptions,
+  pgRevokeSubscription,
+  StorageMode,
+} from '../lib/controlPlaneApi';
 import {
   ApiPlan,
   GatewayExecutionTrace,
@@ -20,6 +29,8 @@ import {
 
 interface InteractiveDocsPortalProps {
   role: UserRole;
+  storageMode?: StorageMode;
+  firebaseUser?: User | null;
   tenants: Tenant[];
   activeTenantId: string;
   services: GatewayService[];
@@ -39,6 +50,8 @@ const METHOD_COLOR: Record<HttpMethod, string> = {
 
 export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
   role,
+  storageMode = 'firestore',
+  firebaseUser = null,
   tenants,
   activeTenantId,
   services,
@@ -71,37 +84,91 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
   const [subscriptions, setSubscriptions] = useState<
     Record<
       string,
-      { planId: string; planName: string; securityType: ApiPlan['securityType']; credential: string; issuedAt: string }
+      { id?: string; planId: string; planName: string; securityType: ApiPlan['securityType']; credential: string; issuedAt: string }
     >
   >({});
+  const [persistedSubs, setPersistedSubs] = useState<ApiSubscriptionRecord[]>([]);
+  const [subError, setSubError] = useState<string | null>(null);
+  const [issuingKey, setIssuingKey] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
   const [mdModalOpen, setMdModalOpen] = useState(false);
   const [bodyDraft, setBodyDraft] = useState<string>(selectedRoute?.requestBodyExample || '');
   const [snippetLang, setSnippetLang] = useState<'curl' | 'typescript' | 'rust'>('curl');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
-  // Live gateway pipeline execution state
+  // Live Gateway vs Dry-Run Preview toggle
+  const canUseLiveGateway = storageMode === 'postgres' && Boolean(firebaseUser);
+  const [execMode, setExecMode] = useState<'live' | 'dryrun'>(canUseLiveGateway ? 'live' : 'dryrun');
+  const [sending, setSending] = useState(false);
   const [rateBuckets, setRateBuckets] = useState<Record<string, number[]>>({});
   const [lbSeq, setLbSeq] = useState(0);
   const [trace, setTrace] = useState<GatewayExecutionTrace | null>(null);
+  const [lastTargetUrl, setLastTargetUrl] = useState<string | null>(null);
 
   const activeSubscription = selectedService ? subscriptions[selectedService.id] : undefined;
 
-  const handleSubscribePlan = (plan: ApiPlan) => {
+  useEffect(() => {
+    setExecMode(canUseLiveGateway ? 'live' : 'dryrun');
+  }, [canUseLiveGateway]);
+
+  useEffect(() => {
+    if (!canUseLiveGateway || !firebaseUser || !selectedService) {
+      setPersistedSubs([]);
+      return;
+    }
+    let cancelled = false;
+    pgListSubscriptions(firebaseUser, selectedService.id)
+      .then((rows) => {
+        if (!cancelled) setPersistedSubs(rows);
+      })
+      .catch(() => {
+        if (!cancelled) setPersistedSubs([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canUseLiveGateway, firebaseUser, selectedService?.id]);
+
+  const handleSubscribePlan = async (plan: ApiPlan) => {
     if (!selectedService || !tenant) return;
-    const prefix =
-      plan.securityType === 'OAUTH2'
-        ? 'ag_oauth2'
-        : plan.securityType === 'JWT'
-          ? 'ag_jwt'
-          : plan.securityType === 'KEY_LESS'
-            ? 'KEY_LESS_OPEN'
-            : 'ag_key';
-    const tokenSuffix = Math.random().toString(36).slice(2, 10);
+    setSubError(null);
+
+    if (canUseLiveGateway && firebaseUser && plan.securityType !== 'KEY_LESS') {
+      setIssuingKey(true);
+      try {
+        const res = await pgCreateSubscription(firebaseUser, selectedService.id, {
+          planName: plan.name,
+          securityType: plan.securityType,
+          rateLimitRpm: plan.rateLimitRpm,
+          quotaPerDay: plan.quotaPerDay,
+        });
+        setSubscriptions((prev) => ({
+          ...prev,
+          [selectedService.id]: {
+            id: res.subscription.id,
+            planId: plan.id,
+            planName: plan.name,
+            securityType: plan.securityType,
+            credential: res.apiKey,
+            issuedAt: new Date().toLocaleTimeString(),
+          },
+        }));
+        setPersistedSubs((prev) => [res.subscription, ...prev]);
+        setBearerToken(res.apiKey);
+        setCopiedKey(false);
+        setTrace(null);
+      } catch (err) {
+        setSubError(err instanceof Error ? err.message : 'Failed to issue API key.');
+      } finally {
+        setIssuingKey(false);
+      }
+      return;
+    }
+
     const issued =
       plan.securityType === 'KEY_LESS'
         ? ''
-        : `${prefix}_${tenant.slug}_${selectedService.slug.slice(0, 8)}_${tokenSuffix}`;
+        : `ag_preview_${tenant.slug}_${Math.random().toString(36).slice(2, 10)}`;
 
     setSubscriptions((prev) => ({
       ...prev,
@@ -118,15 +185,29 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
     setTrace(null);
   };
 
-  const handleRevokeSubscription = () => {
+  const handleRevokeSubscription = async (subId?: string) => {
     if (!selectedService) return;
-    setSubscriptions((prev) => {
-      const next = { ...prev };
-      delete next[selectedService.id];
-      return next;
-    });
-    setBearerToken('');
-    setTrace(null);
+    const targetId = subId || activeSubscription?.id;
+    if (canUseLiveGateway && firebaseUser && targetId) {
+      try {
+        await pgRevokeSubscription(firebaseUser, targetId);
+        setPersistedSubs((prev) =>
+          prev.map((s) => (s.id === targetId ? { ...s, status: 'REVOKED' } : s))
+        );
+      } catch (err) {
+        setSubError(err instanceof Error ? err.message : 'Failed to revoke key.');
+        return;
+      }
+    }
+    if (!subId || subId === activeSubscription?.id) {
+      setSubscriptions((prev) => {
+        const next = { ...prev };
+        delete next[selectedService.id];
+        return next;
+      });
+      setBearerToken('');
+      setTrace(null);
+    }
   };
 
   useEffect(() => {
@@ -151,12 +232,27 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
       }
       setParamValues(defaults);
       setTrace(null);
+      setLastTargetUrl(null);
     }
   }, [selectedRoute?.id]);
 
   const resolvedGatewayPath = useMemo(() => {
     if (!selectedRoute) return '';
     let path = selectedRoute.gatewayPath;
+    for (const p of selectedRoute.params) {
+      if (p.in === 'path') {
+        path = path.replace(`{${p.name}}`, encodeURIComponent(paramValues[p.name] || p.example || '123'));
+      }
+    }
+    const queryParams = selectedRoute.params
+      .filter((p) => p.in === 'query' && paramValues[p.name])
+      .map((p) => `${encodeURIComponent(p.name)}=${encodeURIComponent(paramValues[p.name])}`);
+    return queryParams.length > 0 ? `${path}?${queryParams.join('&')}` : path;
+  }, [selectedRoute, paramValues]);
+
+  const resolvedRelativePath = useMemo(() => {
+    if (!selectedRoute) return '/';
+    let path = selectedRoute.upstreamPath || '/';
     for (const p of selectedRoute.params) {
       if (p.in === 'path') {
         path = path.replace(`{${p.name}}`, encodeURIComponent(paramValues[p.name] || p.example || '123'));
@@ -181,8 +277,81 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
     );
   }, [snippetLang, effectiveGatewayBase, selectedRoute, resolvedGatewayPath, bearerToken, bodyDraft]);
 
-  const handleExecuteRequest = () => {
+  const handleExecuteRequest = async () => {
     if (!selectedService || !selectedRoute || !tenant) return;
+    setLastTargetUrl(null);
+
+    // Live Gateway Mode: real HTTP call via SSRF-safe server proxy to Rust Data Plane
+    if (execMode === 'live' && canUseLiveGateway && firebaseUser) {
+      setSending(true);
+      try {
+        const hdrs: Record<string, string> = { Accept: 'application/json, application/xml, text/plain' };
+        const trimmedCred = bearerToken.trim();
+        if (trimmedCred) {
+          if (trimmedCred.startsWith('ag_key_')) {
+            hdrs['X-Api-Key'] = trimmedCred;
+          } else {
+            hdrs['Authorization'] = trimmedCred.startsWith('Bearer ')
+              ? trimmedCred
+              : `Bearer ${trimmedCred}`;
+          }
+        }
+        if (['POST', 'PUT', 'PATCH'].includes(selectedRoute.method) && bodyDraft.trim()) {
+          hdrs['Content-Type'] = 'application/json';
+        }
+        const liveRes = await pgExecutePortalRequest(firebaseUser, {
+          serviceId: selectedService.id,
+          method: selectedRoute.method,
+          path: resolvedRelativePath,
+          headers: hdrs,
+          body: ['POST', 'PUT', 'PATCH'].includes(selectedRoute.method) ? bodyDraft : undefined,
+        });
+        setLastTargetUrl(liveRes.targetUrl);
+        const policiesHeader = liveRes.headers['x-aegis-policies'] || '';
+        setTrace({
+          status: liveRes.status,
+          statusText: liveRes.statusText,
+          latencyMs: liveRes.latencyMs,
+          selectedNode: liveRes.headers['x-aegis-upstream'] || 'rust-pingora',
+          pqcHandshake: liveRes.headers['x-aegis-crypto'] || 'TLSv1.3 / X25519MLKEM768',
+          mtlsIdentity: policiesHeader ? `policies: ${policiesHeader}` : 'live-gateway',
+          rateLimitRemaining: Number(liveRes.headers['x-ratelimit-remaining'] ?? selectedService.rateLimitRpm),
+          rateLimitTotal: selectedService.rateLimitRpm,
+          converterApplied: selectedService.converterMode,
+          responseContentType: liveRes.headers['content-type'] || 'application/json',
+          responseHeaders: liveRes.headers,
+          responseBody: liveRes.body,
+          executedAt: new Date().toLocaleTimeString(),
+        });
+      } catch (err) {
+        setTrace({
+          status: 502,
+          statusText: 'Bad Gateway',
+          latencyMs: 0,
+          selectedNode: 'unreachable',
+          pqcHandshake: 'n/a',
+          mtlsIdentity: 'live-error',
+          rateLimitRemaining: selectedService.rateLimitRpm,
+          rateLimitTotal: selectedService.rateLimitRpm,
+          converterApplied: selectedService.converterMode,
+          responseContentType: 'application/json',
+          responseHeaders: {},
+          responseBody: JSON.stringify(
+            {
+              error: 'gateway_unreachable',
+              message: err instanceof Error ? err.message : 'Unable to reach live gateway.',
+            },
+            null,
+            2
+          ),
+          executedAt: new Date().toLocaleTimeString(),
+        });
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
+
     const now = Date.now();
     const pqcHandshake =
       tenant.pqcProfile === 'strict_mlkem1024'
@@ -550,7 +719,7 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
                       )}
                       <button
                         type="button"
-                        onClick={handleRevokeSubscription}
+                        onClick={() => void handleRevokeSubscription()}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-red-200 dark:border-red-900 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -581,10 +750,13 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
                         {role === 'admin' ? (
                           <button
                             type="button"
-                            onClick={() => handleSubscribePlan(plan)}
-                            className="w-full px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors"
+                            disabled={issuingKey}
+                            onClick={() => void handleSubscribePlan(plan)}
+                            className="w-full px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors disabled:opacity-50"
                           >
-                            Subscribe &amp; Issue {plan.securityType === 'KEY_LESS' ? 'Access' : 'Key'}
+                            {issuingKey
+                              ? 'Issuing Key…'
+                              : `Subscribe & Issue ${plan.securityType === 'KEY_LESS' ? 'Access' : 'Key'}`}
                           </button>
                         ) : (
                           <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
@@ -593,6 +765,37 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
                         )}
                       </div>
                     ))}
+                  </div>
+                )}
+
+                {subError && <p className="text-xs text-red-600 dark:text-red-400">{subError}</p>}
+
+                {persistedSubs.length > 0 && (
+                  <div className="border-t border-slate-200 dark:border-slate-800 pt-3 space-y-1.5">
+                    <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      Persisted PostgreSQL Subscriptions ({persistedSubs.length})
+                    </p>
+                    <div className="space-y-1">
+                      {persistedSubs.slice(0, 5).map((sub) => (
+                        <div
+                          key={sub.id}
+                          className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-600 dark:text-slate-400"
+                        >
+                          <span>
+                            {sub.keyPrefix}… · {sub.planName} ({sub.status})
+                          </span>
+                          {role === 'admin' && sub.status === 'ACTIVE' && (
+                            <button
+                              type="button"
+                              onClick={() => void handleRevokeSubscription(sub.id)}
+                              className="text-red-600 dark:text-red-400 hover:underline"
+                            >
+                              Revoke
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>
@@ -611,18 +814,53 @@ export const InteractiveDocsPortal: React.FC<InteractiveDocsPortalProps> = ({
                         {resolvedGatewayPath}
                       </code>
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleExecuteRequest}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 text-white hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Play className="w-3.5 h-3.5" />
-                      Send Request
-                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 bg-slate-50 dark:bg-slate-950 text-[11px]">
+                        <button
+                          type="button"
+                          disabled={!canUseLiveGateway}
+                          onClick={() => setExecMode('live')}
+                          className={`px-2 py-1 rounded-md font-medium transition-colors disabled:opacity-40 ${
+                            execMode === 'live'
+                              ? 'bg-emerald-600 text-white'
+                              : 'text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          Live Gateway
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setExecMode('dryrun')}
+                          className={`px-2 py-1 rounded-md font-medium transition-colors ${
+                            execMode === 'dryrun'
+                              ? 'bg-slate-700 text-white'
+                              : 'text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          Dry-Run Preview
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={sending}
+                        onClick={() => void handleExecuteRequest()}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 text-white hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        {sending ? 'Sending…' : 'Send Request'}
+                      </button>
+                    </div>
                   </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {selectedRoute.summary} · Rate limit {selectedService.rateLimitRpm} rpm · Converter:{' '}
-                    {selectedService.converterMode.replaceAll('_', ' ')}
+                    {selectedRoute.summary} · Mode:{' '}
+                    <span className="font-medium text-slate-700 dark:text-slate-200">
+                      {execMode === 'live' ? 'Live Rust Pingora Proxy' : 'Dry-Run Local Preview'}
+                    </span>
+                    {lastTargetUrl && (
+                      <>
+                        {' '}· Target: <code className="font-mono break-all">{lastTargetUrl}</code>
+                      </>
+                    )}
                   </p>
                 </div>
 

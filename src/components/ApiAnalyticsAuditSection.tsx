@@ -1,15 +1,24 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { User } from 'firebase/auth';
 import {
   Activity,
   Bell,
   Clock,
   History,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
+import {
+  AnalyticsOverviewPayload,
+  pgFetchAnalyticsLogs,
+  pgFetchAnalyticsOverview,
+  RealGatewayLogRow,
+  StorageMode,
+} from '../lib/controlPlaneApi';
 import {
   AlertRule,
   AuditEventRecord,
@@ -32,6 +41,8 @@ interface ApiAnalyticsAuditSectionProps {
   api: GatewayService;
   logs: GatewayLogEntry[];
   auditEvents: AuditEventRecord[];
+  storageMode?: StorageMode;
+  firebaseUser?: User | null;
   readOnly?: boolean;
   onUpdateApi: (
     apiId: string,
@@ -78,6 +89,8 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
   api,
   logs,
   auditEvents,
+  storageMode = 'firestore',
+  firebaseUser = null,
   readOnly = false,
   onUpdateApi,
   onRollbackRevision,
@@ -93,6 +106,51 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
     DEFAULT_NOTIFICATION_HOOKS
   );
 
+  // Real PostgreSQL + Prometheus state
+  const isLivePostgres = storageMode === 'postgres' && Boolean(firebaseUser);
+  const [realOverview, setRealOverview] = useState<AnalyticsOverviewPayload | null>(null);
+  const [realLogs, setRealLogs] = useState<RealGatewayLogRow[]>([]);
+  const [loadingReal, setLoadingReal] = useState(false);
+  const [autoRefresh, setAutoRefresh] = useState(false);
+  const [realError, setRealError] = useState<string | null>(null);
+
+  const loadRealTelemetry = useCallback(async () => {
+    if (!isLivePostgres || !firebaseUser) return;
+    if (mode !== 'analytics_overview' && mode !== 'analytics_logs') return;
+    setLoadingReal(true);
+    setRealError(null);
+    try {
+      if (mode === 'analytics_overview') {
+        const data = await pgFetchAnalyticsOverview(firebaseUser, api.id);
+        setRealOverview(data);
+      } else {
+        const rows = await pgFetchAnalyticsLogs(firebaseUser, {
+          serviceId: api.id,
+          status: statusFilter,
+          q: logSearch.trim(),
+          limit: 100,
+        });
+        setRealLogs(rows);
+      }
+    } catch (err) {
+      setRealError(err instanceof Error ? err.message : 'Failed to load live telemetry.');
+    } finally {
+      setLoadingReal(false);
+    }
+  }, [isLivePostgres, firebaseUser, mode, api.id, statusFilter, logSearch]);
+
+  useEffect(() => {
+    void loadRealTelemetry();
+  }, [loadRealTelemetry]);
+
+  useEffect(() => {
+    if (!autoRefresh || !isLivePostgres) return;
+    const id = window.setInterval(() => {
+      void loadRealTelemetry();
+    }, 10000);
+    return () => window.clearInterval(id);
+  }, [autoRefresh, isLivePostgres, loadRealTelemetry]);
+
   const apiLogs = useMemo(
     () => logs.filter((l) => l.apiId === api.id),
     [logs, api.id]
@@ -104,6 +162,20 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
   );
 
   const filteredLogs = useMemo(() => {
+    if (isLivePostgres) {
+      return realLogs.map((r) => ({
+        id: r.id,
+        apiId: r.apiId,
+        method: r.method as GatewayLogEntry['method'],
+        path: r.path,
+        status: r.status,
+        latencyMs: r.latencyMs,
+        entrypoint: r.entrypoint,
+        pqcCipher: r.pqcCipher,
+        upstreamNode: r.upstreamNode,
+        timestamp: r.timestamp,
+      }));
+    }
     const q = logSearch.trim().toLowerCase();
     return apiLogs.filter((entry) => {
       if (statusFilter === '2xx' && (entry.status < 200 || entry.status >= 300)) return false;
@@ -117,9 +189,19 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
         entry.upstreamNode.toLowerCase().includes(q)
       );
     });
-  }, [apiLogs, logSearch, statusFilter]);
+  }, [isLivePostgres, realLogs, apiLogs, logSearch, statusFilter]);
 
   const metrics = useMemo(() => {
+    if (isLivePostgres && realOverview) {
+      return {
+        total: realOverview.totals.totalRequests,
+        count2xx: realOverview.totals.ok2xx,
+        count4xx: realOverview.totals.err4xx,
+        count5xx: realOverview.totals.err5xx,
+        avgLatency: realOverview.totals.totalRequests > 0 ? String(realOverview.totals.avgLatencyMs) : '—',
+        p95: realOverview.totals.totalRequests > 0 ? String(realOverview.totals.p95LatencyMs) : '—',
+      };
+    }
     const total = apiLogs.length;
     const count2xx = apiLogs.filter((l) => l.status >= 200 && l.status < 300).length;
     const count4xx = apiLogs.filter((l) => l.status >= 400 && l.status < 500).length;
@@ -134,7 +216,7 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
         ? sortedLat[Math.min(sortedLat.length - 1, Math.floor(sortedLat.length * 0.95))].toFixed(1)
         : '—';
     return { total, count2xx, count4xx, count5xx, avgLatency, p95 };
-  }, [apiLogs]);
+  }, [isLivePostgres, realOverview, apiLogs]);
 
   const handleAddPathMapping = (e: React.FormEvent) => {
     e.preventDefault();
@@ -209,6 +291,53 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
 
     return (
       <div className="space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs">
+            <span
+              className={`font-mono px-2 py-1 rounded border ${
+                isLivePostgres
+                  ? realOverview?.gatewayReachable
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300'
+                  : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {isLivePostgres
+                ? realOverview?.gatewayReachable
+                  ? `Live: PostgreSQL + Prometheus (${realOverview.adminStatus})`
+                  : 'Live PostgreSQL (Rust admin unreachable)'
+                : 'Preview mode (Firestore fallback)'}
+            </span>
+            {realOverview?.configChecksum && (
+              <span className="text-[11px] font-mono text-slate-500">
+                Checksum: {realOverview.configChecksum.slice(0, 12)}…
+              </span>
+            )}
+          </div>
+          {isLivePostgres && (
+            <div className="flex items-center gap-2">
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+                <input
+                  type="checkbox"
+                  checked={autoRefresh}
+                  onChange={(e) => setAutoRefresh(e.target.checked)}
+                />
+                Auto-refresh (10s)
+              </label>
+              <button
+                type="button"
+                disabled={loadingReal}
+                onClick={() => void loadRealTelemetry()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingReal ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            </div>
+          )}
+        </div>
+        {realError && <p className="text-xs text-red-600 dark:text-red-400">{realError}</p>}
+
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
             <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -218,7 +347,7 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
               {metrics.total}
             </p>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Synced live from Developer Portal &amp; Pingora
+              {isLivePostgres ? 'Persisted in gateway_access_logs' : 'Synced from Developer Portal preview'}
             </p>
           </div>
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
@@ -258,6 +387,35 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
             </p>
           </div>
         </div>
+
+        {isLivePostgres && realOverview && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Prometheus Total</p>
+              <p className="mt-1 text-lg font-semibold font-mono text-slate-900 dark:text-slate-100 tabular-nums">
+                {realOverview.prometheus.totalRequests}
+              </p>
+            </div>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">429 Rate Limited</p>
+              <p className="mt-1 text-lg font-semibold font-mono text-amber-600 dark:text-amber-400 tabular-nums">
+                {realOverview.prometheus.rateLimitedTotal}
+              </p>
+            </div>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Circuit Open</p>
+              <p className="mt-1 text-lg font-semibold font-mono text-red-600 dark:text-red-400 tabular-nums">
+                {realOverview.prometheus.circuitOpenTotal}
+              </p>
+            </div>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Dropped Logs</p>
+              <p className="mt-1 text-lg font-semibold font-mono text-slate-900 dark:text-slate-100 tabular-nums">
+                {realOverview.prometheus.droppedLogsTotal}
+              </p>
+            </div>
+          </div>
+        )}
 
         <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -371,8 +529,20 @@ export const ApiAnalyticsAuditSection: React.FC<ApiAnalyticsAuditSectionProps> =
                 </button>
               ))}
             </div>
+            {isLivePostgres && (
+              <button
+                type="button"
+                disabled={loadingReal}
+                onClick={() => void loadRealTelemetry()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingReal ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            )}
           </div>
         </div>
+        {realError && <p className="px-6 pt-3 text-xs text-red-600 dark:text-red-400">{realError}</p>}
 
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">

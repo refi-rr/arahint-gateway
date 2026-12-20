@@ -14,6 +14,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+use base64::Engine;
+use chrono::Utc;
+use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+
+use crate::policy_engine::{
+    apply_query_param_policy, collect_matching_policies, evaluate_cors_origin,
+    execute_body_policies, get_config_str, has_body_transform_policy, parse_kv_pairs,
+    parse_name_list, CorsPolicy, PolicyFlow,
+};
 use crate::resilience::{
     is_retry_safe, AccessLogRecord, BoundedAuditLogger, CircuitBreakerRegistry, GatewayMetrics,
 };
@@ -43,6 +52,8 @@ fn default_nonce_ttl() -> u64 { 180 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteRule {
+    #[serde(default)]
+    pub service_id: Option<String>,
     pub tenant_slug: String,
     pub service_slug: String,
     pub path_prefix: String,
@@ -94,6 +105,10 @@ pub struct RouteRule {
     pub safe_retry_max_attempts: u32,
     #[serde(default)]
     pub required_scopes: Vec<String>,
+    #[serde(default)]
+    pub policy_flows: Vec<PolicyFlow>,
+    #[serde(default)]
+    pub cors_policy: Option<CorsPolicy>,
     #[serde(default = "default_attest_mode")]
     pub mobile_attestation_mode: String,
     #[serde(default)]
@@ -138,6 +153,8 @@ pub struct ProxyContext {
     pub cache_key: Option<String>,
     pub attested_platform: Option<String>,
     pub response_status: u16,
+    pub request_origin: Option<String>,
+    pub applied_policies: Vec<String>,
 }
 
 pub struct AegisGatewayProxy {
@@ -153,6 +170,9 @@ pub struct AegisGatewayProxy {
     trusted_proxies: Vec<IpNet>,
     internal_signing_secret: Vec<u8>,
     hmac_snap_secret: Option<Vec<u8>>,
+    oauth_hs256_secret: Option<Vec<u8>>,
+    oauth_issuer: String,
+    oauth_audience: Option<String>,
 }
 
 impl AegisGatewayProxy {
@@ -177,6 +197,18 @@ impl AegisGatewayProxy {
             .filter(|v| !v.trim().is_empty())
             .map(String::into_bytes);
 
+        let oauth_hs256_secret = std::env::var("AEGIS_JWT_HS256_SECRET")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(String::into_bytes);
+        let oauth_issuer = std::env::var("AEGIS_JWT_ISSUER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "https://api-gateway.arahint.id".to_string());
+        let oauth_audience = std::env::var("AEGIS_JWT_AUDIENCE")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+
         Self {
             config,
             datastores,
@@ -190,6 +222,9 @@ impl AegisGatewayProxy {
             trusted_proxies,
             internal_signing_secret,
             hmac_snap_secret,
+            oauth_hs256_secret,
+            oauth_issuer,
+            oauth_audience,
         }
     }
 
@@ -245,6 +280,8 @@ impl ProxyHttp for AegisGatewayProxy {
             cache_key: None,
             attested_platform: None,
             response_status: 200,
+            request_origin: None,
+            applied_policies: Vec::new(),
         }
     }
 
@@ -322,6 +359,181 @@ impl ProxyHttp for AegisGatewayProxy {
             return Ok(true);
         }
 
+        // Built-in OAuth2 Authorization Server Metadata
+        if normalized == "/.well-known/oauth-authorization-server" && ctx.method == "GET" {
+            let body = serde_json::json!({
+                "issuer": self.oauth_issuer,
+                "token_endpoint": format!("{}/oauth/token", self.oauth_issuer.trim_end_matches('/')),
+                "grant_types_supported": ["client_credentials"],
+                "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+                "response_types_supported": ["token"]
+            })
+            .to_string();
+            let mut resp = ResponseHeader::build(200, None)?;
+            resp.insert_header("Content-Type", "application/json; charset=utf-8")?;
+            resp.insert_header("Cache-Control", "no-store")?;
+            resp.insert_header("Content-Length", body.len().to_string())?;
+            session.write_response_header(Box::new(resp), false).await?;
+            session.write_response_body(Some(Bytes::from(body)), true).await?;
+            return Ok(true);
+        }
+
+        // Built-in Real OAuth2 Token Endpoint (POST /oauth/token — grant_type=client_credentials)
+        if normalized == "/oauth/token" && ctx.method == "POST" {
+            let Some(ref secret_bytes) = self.oauth_hs256_secret else {
+                return self
+                    .send_problem(
+                        session,
+                        ctx,
+                        503,
+                        "oauth-not-configured",
+                        "Service Unavailable",
+                        "AEGIS_JWT_HS256_SECRET is not configured on gateway",
+                        &[],
+                    )
+                    .await;
+            };
+            let basic_auth = session
+                .req_header()
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Basic "))
+                .map(str::to_string);
+
+            let mut body_bytes = Vec::new();
+            while let Ok(Some(chunk)) = session.read_request_body().await {
+                if body_bytes.len() + chunk.len() > 16_384 {
+                    break;
+                }
+                body_bytes.extend_from_slice(&chunk);
+            }
+            let body_str = std::str::from_utf8(&body_bytes).unwrap_or("");
+            let mut grant_type = String::new();
+            let mut client_id = String::new();
+            let mut client_secret = String::new();
+            let mut requested_scope = String::new();
+
+            if let Some(b64) = basic_auth {
+                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                    if let Ok(pair) = std::str::from_utf8(&decoded) {
+                        if let Some((cid, csec)) = pair.split_once(':') {
+                            client_id = cid.trim().to_string();
+                            client_secret = csec.trim().to_string();
+                        }
+                    }
+                }
+            }
+
+            if body_str.trim_start().starts_with('{') {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(body_str) {
+                    if let Some(g) = json.get("grant_type").and_then(|v| v.as_str()) {
+                        grant_type = g.to_string();
+                    }
+                    if client_id.is_empty() {
+                        client_id = json.get("client_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    }
+                    if client_secret.is_empty() {
+                        client_secret = json.get("client_secret").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    }
+                    requested_scope = json.get("scope").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                }
+            } else {
+                for part in body_str.split('&') {
+                    if let Some((k, v)) = part.split_once('=') {
+                        let decoded_v = v.replace('+', " ");
+                        match k {
+                            "grant_type" => grant_type = decoded_v,
+                            "client_id" if client_id.is_empty() => client_id = decoded_v,
+                            "client_secret" if client_secret.is_empty() => client_secret = decoded_v,
+                            "scope" => requested_scope = decoded_v,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            if grant_type != "client_credentials" {
+                return self
+                    .send_problem(session, ctx, 400, "unsupported-grant-type", "Bad Request", "Only grant_type=client_credentials is supported", &[])
+                    .await;
+            }
+            if client_id.is_empty() || client_secret.is_empty() {
+                return self
+                    .send_problem(session, ctx, 401, "invalid-client", "Unauthorized", "Missing client_id or client_secret", &[])
+                    .await;
+            }
+
+            let Some((tenant_slug, allowed_scopes, _name)) = self
+                .datastores
+                .verify_oauth_client_credentials(&client_id, &client_secret)
+                .await
+            else {
+                return self
+                    .send_problem(session, ctx, 401, "invalid-client", "Unauthorized", "Invalid or revoked OAuth2 client credentials", &[])
+                    .await;
+            };
+
+            let granted_scopes: Vec<String> = if requested_scope.trim().is_empty() {
+                allowed_scopes.clone()
+            } else {
+                let req_list: Vec<&str> = requested_scope.split_whitespace().collect();
+                for s in &req_list {
+                    if !allowed_scopes.iter().any(|a| a == *s) {
+                        return self
+                            .send_problem(session, ctx, 400, "invalid-scope", "Bad Request", "Requested scope exceeds registered client scopes", &[])
+                            .await;
+                    }
+                }
+                req_list.into_iter().map(str::to_string).collect()
+            };
+
+            let now_ts = Utc::now().timestamp() as usize;
+            let expires_in = 3600usize;
+            let scope_str = granted_scopes.join(" ");
+            let mut claims = serde_json::json!({
+                "sub": client_id,
+                "jti": Uuid::new_v4().to_string(),
+                "tenant_id": tenant_slug,
+                "scope": scope_str,
+                "iss": self.oauth_issuer,
+                "iat": now_ts,
+                "exp": now_ts + expires_in,
+            });
+            if let Some(ref aud) = self.oauth_audience {
+                claims["aud"] = serde_json::Value::String(aud.clone());
+            }
+
+            let Ok(token) = encode(
+                &Header::new(Algorithm::HS256),
+                &claims,
+                &EncodingKey::from_secret(secret_bytes),
+            ) else {
+                return self
+                    .send_problem(session, ctx, 500, "token-sign-error", "Internal Server Error", "Failed to sign JWT token", &[])
+                    .await;
+            };
+
+            ctx.response_status = 200;
+            let body = serde_json::json!({
+                "access_token": token,
+                "token_type": "Bearer",
+                "expires_in": expires_in,
+                "scope": scope_str,
+                "tenant_id": tenant_slug,
+            })
+            .to_string();
+            let mut resp = ResponseHeader::build(200, None)?;
+            resp.insert_header("Content-Type", "application/json; charset=utf-8")?;
+            resp.insert_header("Cache-Control", "no-store")?;
+            resp.insert_header("Pragma", "no-cache")?;
+            resp.insert_header("X-Request-Id", ctx.trace_id.as_str())?;
+            resp.insert_header("Content-Length", body.len().to_string())?;
+            session.write_response_header(Box::new(resp), false).await?;
+            session.write_response_body(Some(Bytes::from(body)), true).await?;
+            return Ok(true);
+        }
+
         // Lockdown internal diagnostic paths on public edge listener
         if matches!(normalized.as_str(), "/metrics" | "/debug" | "/swagger" | "/openapi.json") {
             return self
@@ -364,6 +576,61 @@ impl ProxyHttp for AegisGatewayProxy {
                 .await;
         };
 
+        // Capture incoming Origin for CORS enforcement & handle OPTIONS preflight directly
+        let req_origin = session
+            .req_header()
+            .headers
+            .get("origin")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        ctx.request_origin = req_origin.clone();
+
+        if ctx.method == "OPTIONS" {
+            if let Some(ref cors) = route.cors_policy {
+                if let Some(allow_origin) = evaluate_cors_origin(cors, req_origin.as_deref()) {
+                    let mut resp = ResponseHeader::build(204, None)?;
+                    resp.insert_header("Access-Control-Allow-Origin", allow_origin)?;
+                    if !cors.allow_methods.is_empty() {
+                        resp.insert_header("Access-Control-Allow-Methods", cors.allow_methods.join(", "))?;
+                    }
+                    if !cors.allow_headers.is_empty() {
+                        resp.insert_header("Access-Control-Allow-Headers", cors.allow_headers.join(", "))?;
+                    }
+                    if cors.allow_credentials {
+                        resp.insert_header("Access-Control-Allow-Credentials", "true")?;
+                    }
+                    if cors.max_age_sec > 0 {
+                        resp.insert_header("Access-Control-Max-Age", cors.max_age_sec.to_string())?;
+                    }
+                    ctx.response_status = 204;
+                    session.write_response_header(Box::new(resp), true).await?;
+                    return Ok(true);
+                }
+            }
+        }
+
+        // Snapshot request headers into owned values before any mutable session calls (send_problem)
+        let (xff_owned, cl_owned, auth_hdr, api_key_hdr, hmac_sig_owned, hmac_ts_owned, idem_key_owned, play_token, play_pkg, ios_assertion, ios_key_id, ios_bundle, ios_challenge, ios_counter) = {
+            let h = &session.req_header().headers;
+            let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+            (
+                get("x-forwarded-for"),
+                get("content-length").and_then(|s| s.parse::<usize>().ok()),
+                get("authorization"),
+                get("x-api-key"),
+                get("x-signature"),
+                get("x-timestamp"),
+                get("idempotency-key"),
+                get("x-play-integrity-token"),
+                get("x-android-package"),
+                get("x-apple-app-attest-assertion"),
+                get("x-apple-app-attest-key-id"),
+                get("x-ios-bundle-id"),
+                get("x-apple-app-attest-challenge"),
+                get("x-apple-app-attest-counter"),
+            )
+        };
+
         // Stage 3: Emergency Kill-Switch / Maintenance Mode
         if route.kill_switch_enabled {
             return self
@@ -381,8 +648,7 @@ impl ProxyHttp for AegisGatewayProxy {
 
         // Stage 4: IP Allowlist/Denylist (honoring X-Forwarded-For only from trusted proxies)
         let peer_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let xff = req_hdr.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
-        let client_ip = resolve_client_ip(peer_ip, xff, &self.trusted_proxies);
+        let client_ip = resolve_client_ip(peer_ip, xff_owned.as_deref(), &self.trusted_proxies);
         if !is_ip_allowed(client_ip, &route.ip_allowlist_cidrs, &route.ip_denylist_cidrs) {
             return self
                 .send_problem(
@@ -398,12 +664,7 @@ impl ProxyHttp for AegisGatewayProxy {
         }
 
         // Stage 5: Max Body Size Guard via Content-Length
-        if let Some(cl_val) = req_hdr
-            .headers
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<usize>().ok())
-        {
+        if let Some(cl_val) = cl_owned {
             if cl_val > route.max_body_bytes {
                 return self
                     .send_problem(
@@ -421,16 +682,6 @@ impl ProxyHttp for AegisGatewayProxy {
 
         // Stage 6: AuthN (JWT JWKS / API Key / HMAC BI SNAP) + Instant Redis Revocation + Tenant Anti-Spoofing
         if route.oauth_required {
-            let auth_hdr = req_hdr
-                .headers
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let api_key_hdr = req_hdr
-                .headers
-                .get("x-api-key")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
 
             let mut authenticated = false;
 
@@ -493,8 +744,8 @@ impl ProxyHttp for AegisGatewayProxy {
 
         // Optional BI SNAP / Webhook HMAC Signature & Timestamp Window Check
         if route.hmac_snap_enabled {
-            let sig = req_hdr.headers.get("x-signature").and_then(|v| v.to_str().ok());
-            let ts = req_hdr.headers.get("x-timestamp").and_then(|v| v.to_str().ok());
+            let sig = hmac_sig_owned.as_deref();
+            let ts = hmac_ts_owned.as_deref();
             let Some(secret) = self.hmac_snap_secret.as_deref() else {
                 return self
                     .send_problem(
@@ -551,43 +802,6 @@ impl ProxyHttp for AegisGatewayProxy {
                 ios_bundle_ids: route.ios_bundle_ids.clone(),
                 nonce_ttl_sec: route.attestation_nonce_ttl_sec,
             };
-
-            let play_token = req_hdr
-                .headers
-                .get("x-play-integrity-token")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let play_pkg = req_hdr
-                .headers
-                .get("x-android-package")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-
-            let ios_assertion = req_hdr
-                .headers
-                .get("x-apple-app-attest-assertion")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let ios_key_id = req_hdr
-                .headers
-                .get("x-apple-app-attest-key-id")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let ios_bundle = req_hdr
-                .headers
-                .get("x-ios-bundle-id")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let ios_challenge = req_hdr
-                .headers
-                .get("x-apple-app-attest-challenge")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let ios_counter = req_hdr
-                .headers
-                .get("x-apple-app-attest-counter")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
 
             let attest_result = if let (Some(tok), Some(pkg)) = (play_token.as_deref(), play_pkg.as_deref()) {
                 self.mobile_attest_verifier
@@ -659,7 +873,7 @@ impl ProxyHttp for AegisGatewayProxy {
 
         // Stage 7: Idempotency-Key Replay Guard (for financial POST / webhooks)
         if route.idempotency_required && ctx.method == "POST" {
-            let idem_key = req_hdr.headers.get("idempotency-key").and_then(|v| v.to_str().ok());
+            let idem_key = idem_key_owned.as_deref();
             match idem_key {
                 Some(key) if !key.trim().is_empty() => {
                     match self.datastores.claim_idempotency_key(&route.tenant_slug, key, 86400).await {
@@ -785,9 +999,21 @@ impl ProxyHttp for AegisGatewayProxy {
         ctx: &mut Self::CTX,
     ) -> Result<()> {
         if let Some(route) = &ctx.matched_route {
+            let req_policies = collect_matching_policies(
+                &route.policy_flows,
+                &route.path_prefix,
+                &ctx.normalized_path,
+                &ctx.method,
+                "REQUEST",
+            );
+            let should_transform = has_body_transform_policy(&req_policies);
+
             if let Some(chunk) = body.as_ref() {
                 if ctx.buffered_req_body.len() + chunk.len() <= route.max_body_bytes {
                     ctx.buffered_req_body.extend_from_slice(chunk);
+                    if should_transform {
+                        body.take();
+                    }
                 } else {
                     let _ = session.respond_error(413).await;
                     return Ok(());
@@ -799,6 +1025,7 @@ impl ProxyHttp for AegisGatewayProxy {
                 {
                     if route.oas_validation_mode == "enforce" {
                         let _ = session.respond_error(400).await;
+                        return Ok(());
                     } else if route.oas_validation_mode == "shadow" {
                         tracing::warn!(
                             trace_id = %ctx.trace_id,
@@ -806,6 +1033,18 @@ impl ProxyHttp for AegisGatewayProxy {
                             "OAS/JSON threat policy shadow warning"
                         );
                     }
+                }
+                if should_transform {
+                    let (transformed, _ct, applied) = execute_body_policies(
+                        &req_policies,
+                        &ctx.buffered_req_body,
+                        &route.tenant_slug,
+                        &ctx.trace_id,
+                    );
+                    for name in applied {
+                        ctx.applied_policies.push(format!("req:{}", name));
+                    }
+                    *body = Some(Bytes::from(transformed));
                 }
             }
         }
@@ -882,6 +1121,61 @@ impl ProxyHttp for AegisGatewayProxy {
             if is_retry_safe(&ctx.method, upstream_request.headers.contains_key("idempotency-key")) {
                 upstream_request.insert_header("X-Aegis-Retry-Safe", "true")?;
             }
+
+            // Dynamic Policy Studio REQUEST phase: transform-headers, transform-queryparams, body header prep
+            let req_policies = collect_matching_policies(
+                &route.policy_flows,
+                &route.path_prefix,
+                &ctx.normalized_path,
+                &ctx.method,
+                "REQUEST",
+            );
+            let now_iso = Utc::now().to_rfc3339();
+            let vars = [
+                ("{#tenant}", route.tenant_slug.as_str()),
+                ("{#traceId}", ctx.trace_id.as_str()),
+                ("{#now}", now_iso.as_str()),
+                ("{#context.attributes[\"tenant\"]}", route.tenant_slug.as_str()),
+            ];
+            for pol in &req_policies {
+                match pol.plugin_id.as_str() {
+                    "transform-headers" => {
+                        if let Some(rm_raw) = get_config_str(pol, "removeHeaders") {
+                            for name in parse_name_list(rm_raw) {
+                                upstream_request.remove_header(name.as_str());
+                            }
+                        }
+                        if let Some(add_raw) = get_config_str(pol, "addHeaders") {
+                            for (k, v) in parse_kv_pairs(add_raw, &vars) {
+                                let _ = upstream_request.insert_header(k, v);
+                            }
+                        }
+                        ctx.applied_policies.push("req:transform-headers".to_string());
+                    }
+                    "transform-queryparams" => {
+                        let path_part = upstream_request.uri.path().to_string();
+                        let next_query = apply_query_param_policy(upstream_request.uri.query(), pol, &vars);
+                        let new_uri_str = if next_query.is_empty() {
+                            path_part
+                        } else {
+                            format!("{}?{}", path_part, next_query)
+                        };
+                        if let Ok(new_uri) = new_uri_str.parse::<http::Uri>() {
+                            upstream_request.set_uri(new_uri);
+                        }
+                        ctx.applied_policies.push("req:transform-queryparams".to_string());
+                    }
+                    _ => {}
+                }
+            }
+            if has_body_transform_policy(&req_policies) {
+                upstream_request.remove_header("Content-Length");
+                if req_policies.iter().any(|p| p.plugin_id == "json-to-xml") {
+                    let _ = upstream_request.insert_header("Content-Type", "application/xml; charset=utf-8");
+                } else if req_policies.iter().any(|p| p.plugin_id == "xml-to-json" || p.plugin_id == "json-to-json") {
+                    let _ = upstream_request.insert_header("Content-Type", "application/json; charset=utf-8");
+                }
+            }
         }
         Ok(())
     }
@@ -915,9 +1209,65 @@ impl ProxyHttp for AegisGatewayProxy {
         upstream_response.remove_header("X-Powered-By");
 
         if let Some(route) = &ctx.matched_route {
-            if route.converter_mode == "json_to_xml" {
-                upstream_response.insert_header("Content-Type", "application/xml; charset=utf-8")?;
+            // Apply real CORS headers from route.cors_policy
+            if let Some(ref cors) = route.cors_policy {
+                if let Some(allow_origin) = evaluate_cors_origin(cors, ctx.request_origin.as_deref()) {
+                    upstream_response.insert_header("Access-Control-Allow-Origin", allow_origin)?;
+                    if !cors.expose_headers.is_empty() {
+                        upstream_response.insert_header("Access-Control-Expose-Headers", cors.expose_headers.join(", "))?;
+                    }
+                    if cors.allow_credentials {
+                        upstream_response.insert_header("Access-Control-Allow-Credentials", "true")?;
+                    }
+                }
+            }
+
+            // Dynamic Policy Studio RESPONSE phase: transform-headers + body policy header prep
+            let resp_policies = collect_matching_policies(
+                &route.policy_flows,
+                &route.path_prefix,
+                &ctx.normalized_path,
+                &ctx.method,
+                "RESPONSE",
+            );
+            let now_iso = Utc::now().to_rfc3339();
+            let vars = [
+                ("{#tenant}", route.tenant_slug.as_str()),
+                ("{#traceId}", ctx.trace_id.as_str()),
+                ("{#now}", now_iso.as_str()),
+            ];
+            for pol in &resp_policies {
+                if pol.plugin_id == "transform-headers" {
+                    if let Some(rm_raw) = get_config_str(pol, "removeHeaders") {
+                        for name in parse_name_list(rm_raw) {
+                            upstream_response.remove_header(name.as_str());
+                        }
+                    }
+                    if let Some(add_raw) = get_config_str(pol, "addHeaders") {
+                        for (k, v) in parse_kv_pairs(add_raw, &vars) {
+                            let _ = upstream_response.insert_header(k, v);
+                        }
+                    }
+                    ctx.applied_policies.push("res:transform-headers".to_string());
+                }
+            }
+
+            let resp_has_body_policy = has_body_transform_policy(&resp_policies);
+            if resp_has_body_policy || route.converter_mode == "json_to_xml" {
                 upstream_response.remove_header("Content-Length");
+                if resp_policies.iter().any(|p| p.plugin_id == "json-to-xml")
+                    || route.converter_mode == "json_to_xml"
+                {
+                    upstream_response.insert_header("Content-Type", "application/xml; charset=utf-8")?;
+                } else if resp_policies
+                    .iter()
+                    .any(|p| p.plugin_id == "xml-to-json" || p.plugin_id == "json-to-json")
+                {
+                    upstream_response.insert_header("Content-Type", "application/json; charset=utf-8")?;
+                }
+            }
+            if !ctx.applied_policies.is_empty() {
+                upstream_response.insert_header("X-Aegis-Policies", ctx.applied_policies.join(","))?;
             }
         }
         Ok(())
@@ -931,19 +1281,42 @@ impl ProxyHttp for AegisGatewayProxy {
         ctx: &mut Self::CTX,
     ) -> Result<Option<Duration>> {
         if let Some(route) = &ctx.matched_route {
-            if route.converter_mode == "json_to_xml" {
+            let resp_policies = collect_matching_policies(
+                &route.policy_flows,
+                &route.path_prefix,
+                &ctx.normalized_path,
+                &ctx.method,
+                "RESPONSE",
+            );
+            let run_policy_body = has_body_transform_policy(&resp_policies);
+            let run_xml_fallback = route.converter_mode == "json_to_xml";
+
+            if run_policy_body || run_xml_fallback {
                 if let Some(chunk) = body.take() {
                     ctx.buffered_resp_body.extend_from_slice(&chunk);
                 }
                 if end_of_stream {
-                    if let Ok(json_val) =
-                        serde_json::from_slice::<serde_json::Value>(&ctx.buffered_resp_body)
-                    {
-                        let xml = format!(
-                            "<AegisResponse><payload>{}</payload></AegisResponse>",
-                            json_val
+                    if run_policy_body {
+                        let (transformed, _ct, applied) = execute_body_policies(
+                            &resp_policies,
+                            &ctx.buffered_resp_body,
+                            &route.tenant_slug,
+                            &ctx.trace_id,
                         );
-                        *body = Some(Bytes::from(xml));
+                        for name in applied {
+                            ctx.applied_policies.push(format!("res:{}", name));
+                        }
+                        *body = Some(Bytes::from(transformed));
+                    } else if run_xml_fallback {
+                        if let Ok(raw_text) = std::str::from_utf8(&ctx.buffered_resp_body) {
+                            if let Some(xml) = crate::policy_engine::json_to_xml_string(raw_text, "ArahintResponse") {
+                                *body = Some(Bytes::from(xml));
+                            } else {
+                                *body = Some(Bytes::from(ctx.buffered_resp_body.clone()));
+                            }
+                        } else {
+                            *body = Some(Bytes::from(ctx.buffered_resp_body.clone()));
+                        }
                     }
                 }
             }
@@ -952,21 +1325,39 @@ impl ProxyHttp for AegisGatewayProxy {
     }
 
     async fn logging(&self, _session: &mut Session, _e: Option<&pingora_core::Error>, ctx: &mut Self::CTX) {
-        let (tenant, template, scrub) = match &ctx.matched_route {
-            Some(r) => (r.tenant_slug.clone(), r.path_prefix.clone(), r.pii_scrubbing_enabled),
-            None => ("unknown".to_string(), "/unmatched".to_string(), true),
+        let (service_id, tenant, template, scrub) = match &ctx.matched_route {
+            Some(r) => (
+                r.service_id.clone(),
+                r.tenant_slug.clone(),
+                r.path_prefix.clone(),
+                r.pii_scrubbing_enabled,
+            ),
+            None => (None, "unknown".to_string(), "/unmatched".to_string(), true),
         };
         self.metrics.observe_request(&tenant, &template, ctx.response_status);
         self.audit_logger.enqueue(
             AccessLogRecord {
                 trace_id: ctx.trace_id.clone(),
+                service_id,
                 tenant,
                 route_template: template,
                 method: ctx.method.clone(),
+                path: ctx.normalized_path.clone(),
                 status: ctx.response_status,
                 latency_ms: ctx.started_at.elapsed().as_millis() as u64,
                 upstream: ctx.selected_upstream.clone(),
-                detail_scrubbed: format!("sub={} path={}", ctx.verified_sub, ctx.normalized_path),
+                entrypoint: "HTTP Proxy".to_string(),
+                pqc_cipher: "X25519MLKEM768".to_string(),
+                detail_scrubbed: format!(
+                    "sub={} path={} policies={}",
+                    ctx.verified_sub,
+                    ctx.normalized_path,
+                    if ctx.applied_policies.is_empty() {
+                        "none".to_string()
+                    } else {
+                        ctx.applied_policies.join(",")
+                    }
+                ),
             },
             scrub,
         );

@@ -6,7 +6,12 @@ use sqlx::{PgPool, Row};
 use std::time::Duration;
 use tracing::{info, warn};
 
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+use crate::policy_engine::{extract_required_scopes_from_flows, parse_cors_policy, parse_policy_flows};
 use crate::proxy::RouteRule;
+use crate::resilience::AccessLogRecord;
 
 /// Connects AegisGate directly to existing PostgreSQL and Redis instances
 /// running on the host machine (configured via DATABASE_URL and REDIS_URL).
@@ -94,6 +99,7 @@ impl HostDatastores {
         let rows = sqlx::query(
             r#"
             SELECT
+                s.id::text AS service_id,
                 t.slug AS tenant_slug,
                 s.slug AS service_slug,
                 s.context_path AS path_prefix,
@@ -103,6 +109,8 @@ impl HostDatastores {
                 s.converter_mode,
                 s.oauth_required,
                 s.mesh_mtls_spiffe,
+                COALESCE(s.policy_flows_json, '[]'::jsonb) AS policy_flows_json,
+                COALESCE(s.cors_json, '{}'::jsonb) AS cors_json,
                 COALESCE(p.kill_switch_enabled, FALSE) AS kill_switch_enabled,
                 COALESCE(p.kill_switch_retry_after_sec, 120) AS kill_switch_retry_after_sec,
                 COALESCE(p.rate_limit_key_strategy, 'jwt_sub_tenant') AS rate_limit_key_strategy,
@@ -152,7 +160,16 @@ impl HostDatastores {
             if upstream_pool.is_empty() {
                 continue;
             }
+            let policy_flows_val: serde_json::Value =
+                row.try_get("policy_flows_json").unwrap_or_default();
+            let policy_flows = parse_policy_flows(&policy_flows_val);
+            let cors_val: serde_json::Value =
+                row.try_get("cors_json").unwrap_or_default();
+            let cors_policy = parse_cors_policy(&cors_val);
+            let required_scopes = extract_required_scopes_from_flows(&policy_flows);
+
             routes.push(RouteRule {
+                service_id: row.try_get("service_id").ok(),
                 tenant_slug: row.try_get("tenant_slug").unwrap_or_default(),
                 service_slug: row.try_get("service_slug").unwrap_or_default(),
                 path_prefix: row.try_get("path_prefix").unwrap_or_default(),
@@ -192,7 +209,9 @@ impl HostDatastores {
                 read_timeout_ms: row.try_get::<i32, _>("read_timeout_ms").unwrap_or(8000) as u64,
                 write_timeout_ms: row.try_get::<i32, _>("write_timeout_ms").unwrap_or(5000) as u64,
                 safe_retry_max_attempts: row.try_get::<i32, _>("safe_retry_max_attempts").unwrap_or(2) as u32,
-                required_scopes: Vec::new(),
+                required_scopes,
+                policy_flows,
+                cors_policy,
                 mobile_attestation_mode: row
                     .try_get("mobile_attestation_mode")
                     .unwrap_or_else(|_| "off".to_string()),
@@ -369,5 +388,89 @@ impl HostDatastores {
             true
         };
         (pg_ok, redis_ok)
+    }
+
+    /// Verifies OAuth2 client_credentials using constant-time salted SHA-256 against PostgreSQL.
+    /// Expected stored hash format: "sha256_salted_v1$<salt_hex>$<sha256_hex(salt_hex + ':' + secret)>"
+    pub async fn verify_oauth_client_credentials(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Option<(String, Vec<String>, String)> {
+        let pool = self.pg_pool.as_ref()?;
+        let row = sqlx::query(
+            r#"
+            SELECT t.slug AS tenant_slug, c.scopes, c.name, c.secret_hash
+            FROM control_plane_oauth_clients c
+            INNER JOIN tenants t ON t.id = c.tenant_id
+            WHERE c.client_id_public = $1
+              AND c.status = 'active'
+              AND t.status = 'active'
+            LIMIT 1
+            "#,
+        )
+        .bind(client_id)
+        .fetch_optional(pool)
+        .await
+        .ok()??;
+
+        let stored_hash: String = row.try_get("secret_hash").unwrap_or_default();
+        let mut parts = stored_hash.split('$');
+        let scheme = parts.next()?;
+        let salt = parts.next()?;
+        let expected_hex = parts.next()?;
+        if scheme != "sha256_salted_v1" || salt.is_empty() || expected_hex.is_empty() {
+            return None;
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update(salt.as_bytes());
+        hasher.update(b":");
+        hasher.update(client_secret.as_bytes());
+        let computed_hex = format!("{:x}", hasher.finalize());
+
+        if computed_hex.len() == expected_hex.len()
+            && bool::from(computed_hex.as_bytes().ct_eq(expected_hex.as_bytes()))
+        {
+            let tenant_slug: String = row.try_get("tenant_slug").unwrap_or_default();
+            let scopes: Vec<String> = row.try_get("scopes").unwrap_or_default();
+            let name: String = row.try_get("name").unwrap_or_default();
+            Some((tenant_slug, scopes, name))
+        } else {
+            None
+        }
+    }
+
+    /// Persists a scrubbed access log row asynchronously into Host PostgreSQL.
+    pub async fn insert_access_log(&self, rec: &AccessLogRecord) {
+        let Some(pool) = self.pg_pool.as_ref() else {
+            return;
+        };
+        let service_uuid = rec
+            .service_id
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO gateway_access_logs (
+                trace_id, service_id, tenant_slug, route_template, method, path,
+                status, latency_ms, upstream_node, entrypoint, pqc_cipher, detail_scrubbed
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            "#,
+        )
+        .bind(&rec.trace_id)
+        .bind(service_uuid)
+        .bind(&rec.tenant)
+        .bind(&rec.route_template)
+        .bind(&rec.method)
+        .bind(&rec.path)
+        .bind(rec.status as i32)
+        .bind(rec.latency_ms.min(i32::MAX as u64) as i32)
+        .bind(&rec.upstream)
+        .bind(&rec.entrypoint)
+        .bind(&rec.pqc_cipher)
+        .bind(&rec.detail_scrubbed)
+        .execute(pool)
+        .await;
     }
 }

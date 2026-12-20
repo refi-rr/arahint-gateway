@@ -88,12 +88,16 @@ pub fn is_retry_safe(method: &str, has_idempotency_key: bool) -> bool {
 #[derive(Debug, Clone, Serialize)]
 pub struct AccessLogRecord {
     pub trace_id: String,
+    pub service_id: Option<String>,
     pub tenant: String,
     pub route_template: String,
     pub method: String,
+    pub path: String,
     pub status: u16,
     pub latency_ms: u64,
     pub upstream: String,
+    pub entrypoint: String,
+    pub pqc_cipher: String,
     pub detail_scrubbed: String,
 }
 
@@ -110,18 +114,25 @@ impl BoundedAuditLogger {
         (Self { tx, dropped }, rx)
     }
 
-    pub async fn drain_loop(mut rx: mpsc::Receiver<AccessLogRecord>) {
+    pub async fn drain_loop(
+        mut rx: mpsc::Receiver<AccessLogRecord>,
+        datastores: Arc<crate::storage::HostDatastores>,
+    ) {
         while let Some(rec) = rx.recv().await {
             if let Ok(line) = serde_json::to_string(&rec) {
                 info!(target: "aegis_access_log", "{}", line);
             }
+            datastores.insert_access_log(&rec).await;
         }
     }
 
     #[allow(dead_code)]
-    pub fn spawn(capacity: usize) -> Self {
+    pub fn spawn(
+        capacity: usize,
+        datastores: Arc<crate::storage::HostDatastores>,
+    ) -> Self {
         let (logger, rx) = Self::new_channel(capacity);
-        tokio::spawn(Self::drain_loop(rx));
+        tokio::spawn(Self::drain_loop(rx, datastores));
         logger
     }
 
@@ -206,6 +217,29 @@ impl GatewayMetrics {
             dropped_logs
         ));
         out
+    }
+
+    pub fn render_json(&self, dropped_logs: u64) -> String {
+        let map = self.route_requests.lock();
+        let series: Vec<serde_json::Value> = map
+            .iter()
+            .map(|((tenant, template, status), count)| {
+                serde_json::json!({
+                    "tenant": tenant,
+                    "route_template": template,
+                    "status": status,
+                    "count": count,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "config_checksum": self.config_checksum(),
+            "rate_limited_total": self.rate_limited_total.load(Ordering::Relaxed),
+            "circuit_open_total": self.circuit_open_total.load(Ordering::Relaxed),
+            "access_log_dropped_total": dropped_logs,
+            "requests": series,
+        })
+        .to_string()
     }
 }
 

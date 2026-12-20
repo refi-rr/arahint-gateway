@@ -332,12 +332,12 @@ jobs:
           fi
 
           echo ">> [1/2] Building ${BE_IMAGE}..."
-          docker build --platform linux/amd64 --progress=plain \
+          docker build --platform linux/amd64 --provenance=false --sbom=false --progress=plain \
             -f "$BE_DOCKERFILE" \
             -t "$BE_IMAGE" "$BE_CONTEXT"
 
           echo ">> [2/2] Building ${FE_IMAGE}..."
-          docker build --platform linux/amd64 --progress=plain \
+          docker build --platform linux/amd64 --provenance=false --sbom=false --progress=plain \
             -f "$FE_DOCKERFILE" \
             ${FE_BUILD_ARGS[@]+"${FE_BUILD_ARGS[@]}"} \
             -t "$FE_IMAGE" "$FE_CONTEXT"
@@ -402,10 +402,35 @@ jobs:
             docker image inspect "$FE_IMAGE" >/dev/null 2>&1 && docker tag "$FE_IMAGE" aegisgate-fe:prev || true
           EOF
 
-          echo ">> Streaming verified images to RHEL (docker save | gzip -1 | ssh docker load)..."
-          docker save "$BE_IMAGE" "$FE_IMAGE" \
-            | gzip -1 \
-            | ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_HOST}" "gunzip | docker load"
+          echo ">> Shipping verified images to RHEL one-by-one (upload .tar.gz -> local docker load -i)..."
+          for img in "$BE_IMAGE" "$FE_IMAGE"; do
+            SAFE_NAME="$(echo "$img" | tr '/:' '__')"
+            REMOTE_TAR="/tmp/.aegisgate-load-${SAFE_NAME}.tar.gz"
+            echo ">> [upload] ${img} -> ${REMOTE_TAR}"
+            docker save "$img" | gzip -1 \
+              | ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_HOST}" "cat > '${REMOTE_TAR}'"
+
+            echo ">> [load] docker load -i ${REMOTE_TAR}"
+            ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_HOST}" \
+              bash -s -- "$REMOTE_TAR" <<'LOAD_EOF'
+              set -euo pipefail
+              REMOTE_TAR="$1"
+              trap 'rm -f "$REMOTE_TAR"' EXIT
+              for attempt in 1 2; do
+                if OUTPUT=$(docker load -i "$REMOTE_TAR" 2>&1); then
+                  echo "$OUTPUT"
+                  exit 0
+                fi
+                echo "!! docker load percobaan ${attempt} gagal: ${OUTPUT}"
+                if [ "$attempt" -eq 1 ] && echo "$OUTPUT" | grep -qiE 'lease does not exist|tar-blobs/'; then
+                  echo ">> Transient containerd lease error terdeteksi; menunggu 5 detik lalu ulangi..."
+                  sleep 5
+                else
+                  exit 1
+                fi
+              done
+          LOAD_EOF
+          done
 
           echo ">> Shipped commit: ${GITHUB_SHA::7}"
 

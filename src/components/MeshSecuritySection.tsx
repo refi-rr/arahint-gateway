@@ -1,5 +1,11 @@
-import React, { useMemo, useState } from 'react';
-import { Copy, KeyRound, Network, Plus, ShieldAlert, ShieldCheck } from 'lucide-react';
+import React, { useState } from 'react';
+import { User } from 'firebase/auth';
+import { Check, Copy, KeyRound, Network, Play, Plus, ShieldAlert, ShieldCheck } from 'lucide-react';
+import {
+  pgExchangeOAuthToken,
+  pgRevokeOAuthToken,
+  StorageMode,
+} from '../lib/controlPlaneApi';
 import {
   GatewayService,
   OAuthClientRecord,
@@ -10,6 +16,9 @@ import {
 
 interface MeshSecuritySectionProps {
   role: UserRole;
+  storageMode?: StorageMode;
+  firebaseUser?: User | null;
+  gatewayBaseUrl?: string;
   tenants: Tenant[];
   activeTenantId: string;
   services: GatewayService[];
@@ -19,7 +28,12 @@ interface MeshSecuritySectionProps {
     serviceId: string,
     patch: Partial<Pick<GatewayService, 'meshMtlsEnabled' | 'oauthRequired' | 'canaryWeightPercent'>>
   ) => void;
-  onCreateOAuthClient: (client: OAuthClientRecord) => void;
+  onCreateOAuthClient: (payload: {
+    tenantId: string;
+    name: string;
+    grantTypes: string[];
+    scopes: string[];
+  }) => Promise<{ client: OAuthClientRecord; clientSecret?: string } | null>;
   onRevokeOAuthClient: (clientId: string) => void;
 }
 
@@ -33,6 +47,9 @@ function generateSecureHex(bytesLen: number): string {
 
 export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
   role,
+  storageMode = 'firestore',
+  firebaseUser = null,
+  gatewayBaseUrl = 'https://api-gateway.arahint.id',
   tenants,
   activeTenantId,
   services,
@@ -46,6 +63,7 @@ export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
   const activeTenant = tenants.find((t) => t.id === activeTenantId) || tenants[0];
   const visibleServices = services;
   const visibleClients = oauthClients;
+  const effectiveGatewayBase = gatewayBaseUrl.replace(/\/+$/, '');
 
   const [meshSvcId, setMeshSvcId] = useState(visibleServices[0]?.id || '');
   const activeMeshSvc =
@@ -54,42 +72,110 @@ export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
   // New OAuth2 client form state
   const [clientName, setClientName] = useState('');
   const [clientScopes, setClientScopes] = useState('api:read, payments:write');
-  const [oneTimeSecret, setOneTimeSecret] = useState<string | null>(null);
+  const [issuing, setIssuing] = useState(false);
+  const [oneTimeCreds, setOneTimeCreds] = useState<{ clientId: string; secret: string } | null>(null);
   const [clientError, setClientError] = useState<string | null>(null);
   const [copiedSecret, setCopiedSecret] = useState(false);
 
-  const handleIssueClient = (e: React.FormEvent) => {
+  // Real Token Exchange tester state
+  const [testClientId, setTestClientId] = useState('');
+  const [testClientSecret, setTestClientSecret] = useState('');
+  const [testScope, setTestScope] = useState('');
+  const [exchanging, setExchanging] = useState(false);
+  const [tokenResult, setTokenResult] = useState<{
+    accessToken: string;
+    expiresIn: number;
+    scope: string;
+    tenantId: string;
+    jti: string;
+    synced: boolean;
+  } | null>(null);
+  const [tokenError, setTokenError] = useState<string | null>(null);
+  const [copiedJwt, setCopiedJwt] = useState(false);
+  const [revokeMsg, setRevokeMsg] = useState<string | null>(null);
+
+  const handleIssueClient = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!clientName.trim() || !activeTenant) {
       setClientError('Client application name is required.');
       return;
     }
     setClientError(null);
-    const publicId = `ag_cid_${activeTenant.slug.slice(0, 8)}_${generateSecureHex(4)}`;
-    const ephemeralSecret = `ag_sec_${generateSecureHex(20)}`;
-    const parsedScopes = clientScopes
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .slice(0, 12);
+    setIssuing(true);
+    try {
+      const parsedScopes = clientScopes
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 12);
 
-    const record: OAuthClientRecord = {
-      id: `oauth_${Date.now().toString(36)}`,
-      tenantId: activeTenant.id,
-      ownerUid: 'current_user',
-      name: clientName.trim(),
-      clientIdPublic: publicId,
-      secretPrefix: `${ephemeralSecret.slice(0, 11)}****`,
-      grantTypes: ['client_credentials', 'authorization_code_pkce'],
-      scopes: parsedScopes.length > 0 ? parsedScopes : ['api:read'],
-      status: 'active',
-      createdAtIso: new Date().toISOString(),
-    };
+      const created = await onCreateOAuthClient({
+        tenantId: activeTenant.id,
+        name: clientName.trim(),
+        grantTypes: ['client_credentials'],
+        scopes: parsedScopes.length > 0 ? parsedScopes : ['api:read'],
+      });
+      if (created?.client && created.clientSecret) {
+        setOneTimeCreds({
+          clientId: created.client.clientIdPublic,
+          secret: created.clientSecret,
+        });
+        setTestClientId(created.client.clientIdPublic);
+        setTestClientSecret(created.clientSecret);
+        setTestScope(created.client.scopes.join(' '));
+        setClientName('');
+        setCopiedSecret(false);
+      }
+    } finally {
+      setIssuing(false);
+    }
+  };
 
-    onCreateOAuthClient(record);
-    setOneTimeSecret(ephemeralSecret);
-    setClientName('');
-    setCopiedSecret(false);
+  const handleTestTokenExchange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTokenError(null);
+    setRevokeMsg(null);
+    setTokenResult(null);
+    if (!testClientId.trim() || !testClientSecret.trim()) {
+      setTokenError('Client ID and Client Secret are required.');
+      return;
+    }
+    setExchanging(true);
+    try {
+      const res = await pgExchangeOAuthToken({
+        clientId: testClientId.trim(),
+        clientSecret: testClientSecret.trim(),
+        scope: testScope.trim(),
+      });
+      setTokenResult({
+        accessToken: res.access_token,
+        expiresIn: res.expires_in,
+        scope: res.scope,
+        tenantId: res.tenant_id,
+        jti: res.jti,
+        synced: Boolean(res.jwt_secret_synced),
+      });
+      setCopiedJwt(false);
+    } catch (err) {
+      setTokenError(err instanceof Error ? err.message : 'Token exchange failed.');
+    } finally {
+      setExchanging(false);
+    }
+  };
+
+  const handleRevokeIssuedJwt = async () => {
+    if (!tokenResult || !firebaseUser) return;
+    setRevokeMsg(null);
+    setTokenError(null);
+    try {
+      await pgRevokeOAuthToken(firebaseUser, {
+        targetType: 'jti',
+        identifier: tokenResult.jti,
+      });
+      setRevokeMsg(`JWT jti=${tokenResult.jti} revoked in Redis.`);
+    } catch (err) {
+      setTokenError(err instanceof Error ? err.message : 'Failed to revoke JWT.');
+    }
   };
 
   return (
@@ -443,30 +529,35 @@ export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
             <div className="md:col-span-3">
               <button
                 type="submit"
-                disabled={!activeTenant}
+                disabled={!activeTenant || issuing}
                 className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 text-white hover:bg-blue-800 transition-colors whitespace-nowrap disabled:opacity-50"
               >
                 <Plus className="w-3.5 h-3.5" />
-                Issue OAuth2 Client
+                {issuing ? 'Issuing…' : 'Issue OAuth2 Client'}
               </button>
             </div>
             {clientError && <p className="md:col-span-12 text-xs text-red-600 dark:text-red-400">{clientError}</p>}
-            {oneTimeSecret && (
+            {oneTimeCreds && (
               <div className="md:col-span-12 flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-xs">
-                <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200">
-                  <ShieldAlert className="w-4 h-4 shrink-0" />
-                  <span>
-                    One-time Client Secret (copy now):{' '}
-                    <code className="font-mono font-semibold">{oneTimeSecret}</code>
-                  </span>
+                <div className="flex items-start gap-2 text-amber-900 dark:text-amber-200 min-w-0">
+                  <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5 min-w-0">
+                    <div>
+                      Client ID: <code className="font-mono font-semibold">{oneTimeCreds.clientId}</code>
+                    </div>
+                    <div className="break-all">
+                      One-time Client Secret (stored hashed with salted SHA-256):{' '}
+                      <code className="font-mono font-semibold">{oneTimeCreds.secret}</code>
+                    </div>
+                  </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => {
-                    void navigator.clipboard?.writeText(oneTimeSecret);
+                    void navigator.clipboard?.writeText(oneTimeCreds.secret);
                     setCopiedSecret(true);
                   }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-amber-400 dark:border-amber-700 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-amber-400 dark:border-amber-700 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 shrink-0"
                 >
                   <Copy className="w-3 h-3" />
                   {copiedSecret ? 'Copied' : 'Copy Secret'}
@@ -475,6 +566,127 @@ export const MeshSecuritySection: React.FC<MeshSecuritySectionProps> = ({
             )}
           </form>
         )}
+
+        {/* Real OAuth2 Token Exchange Tester */}
+        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Built-in OAuth2 Token Server (client_credentials → HS256 JWT)
+              </h4>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Public gateway endpoint:{' '}
+                <code className="font-mono">{effectiveGatewayBase}/oauth/token</code>
+                {storageMode !== 'postgres' && ' · Connect PostgreSQL to enable live token issuance.'}
+              </p>
+            </div>
+          </div>
+
+          <form onSubmit={handleTestTokenExchange} className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+            <div className="md:col-span-3">
+              <label htmlFor="tok-client-id" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                client_id
+              </label>
+              <input
+                id="tok-client-id"
+                type="text"
+                value={testClientId}
+                onChange={(e) => setTestClientId(e.target.value)}
+                placeholder="ag_cli_..."
+                className="w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+              />
+            </div>
+            <div className="md:col-span-4">
+              <label htmlFor="tok-client-secret" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                client_secret
+              </label>
+              <input
+                id="tok-client-secret"
+                type="password"
+                value={testClientSecret}
+                onChange={(e) => setTestClientSecret(e.target.value)}
+                placeholder="ag_sec_..."
+                className="w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <label htmlFor="tok-scope" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                scope (optional)
+              </label>
+              <input
+                id="tok-scope"
+                type="text"
+                value={testScope}
+                onChange={(e) => setTestScope(e.target.value)}
+                placeholder="api:read"
+                className="w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+              />
+            </div>
+            <div className="md:col-span-3">
+              <button
+                type="submit"
+                disabled={exchanging || storageMode !== 'postgres'}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 disabled:opacity-50"
+              >
+                <Play className="w-3.5 h-3.5" />
+                {exchanging ? 'Exchanging…' : 'Test Token Exchange'}
+              </button>
+            </div>
+          </form>
+
+          {tokenError && (
+            <p className="text-xs text-red-600 dark:text-red-400">{tokenError}</p>
+          )}
+          {revokeMsg && (
+            <p className="text-xs text-emerald-700 dark:text-emerald-400">{revokeMsg}</p>
+          )}
+
+          {tokenResult && (
+            <div className="rounded-lg border border-emerald-200 dark:border-emerald-900 bg-slate-950 p-3 space-y-2 text-xs font-mono text-slate-100">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-emerald-400">
+                <span>
+                  Bearer JWT issued · tenant={tokenResult.tenantId} · exp={tokenResult.expiresIn}s · scope={tokenResult.scope}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(tokenResult.accessToken);
+                      setCopiedJwt(true);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-emerald-700 text-emerald-300 hover:bg-emerald-950"
+                  >
+                    {copiedJwt ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                    {copiedJwt ? 'Copied' : 'Copy JWT'}
+                  </button>
+                  {isAdmin && storageMode === 'postgres' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRevokeIssuedJwt()}
+                      className="px-2 py-0.5 rounded border border-red-700 text-red-300 hover:bg-red-950"
+                    >
+                      Revoke jti
+                    </button>
+                  )}
+                </div>
+              </div>
+              {!tokenResult.synced && (
+                <p className="text-[11px] text-amber-300">
+                  Note: AEGIS_JWT_HS256_SECRET is not set on this Control Plane yet — set the same secret on FE and Rust BE so this JWT validates across both.
+                </p>
+              )}
+              <div className="break-all text-slate-300 text-[11px] leading-relaxed">
+                {tokenResult.accessToken}
+              </div>
+            </div>
+          )}
+
+          <pre className="p-3 rounded-lg bg-slate-950 text-slate-200 text-[11px] font-mono overflow-x-auto leading-relaxed">
+{`curl -X POST "${effectiveGatewayBase}/oauth/token" \\
+  -H "Content-Type: application/x-www-form-urlencoded" \\
+  -d "grant_type=client_credentials&client_id=${testClientId || '<CLIENT_ID>'}&client_secret=<CLIENT_SECRET>"`}
+          </pre>
+        </div>
 
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
