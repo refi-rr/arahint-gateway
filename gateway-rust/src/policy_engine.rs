@@ -1,7 +1,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CorsPolicy {
@@ -36,7 +36,7 @@ pub struct PolicyInstance {
     #[serde(default)]
     pub condition: String,
     #[serde(default)]
-    pub config: HashMap<String, Value>,
+    pub config: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -34,7 +34,9 @@ serde_yaml = "0.9"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "json", "chrono", "uuid"] }
 subtle = "2.6"
-tokio = { version = "1.41", features = ["full"] }
+# Pin <1.54 because tokio 1.54 added assert!(capacity > 0) in BufReader/BufStream::with_capacity,
+# which panics in pingora-core 0.8.1 protocols/l4/stream.rs:473 on the first TCP connection.
+tokio = { version = ">=1.41, <1.54", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }
