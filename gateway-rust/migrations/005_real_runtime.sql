@@ -20,12 +20,15 @@ CREATE TABLE IF NOT EXISTS gateway_access_logs (
     path            TEXT NOT NULL,
     status          INTEGER NOT NULL,
     latency_ms      INTEGER NOT NULL,
-    upstream_node   TEXT NOT NULL DEFAULT '',
+    upstream        TEXT NOT NULL DEFAULT '',
     entrypoint      TEXT NOT NULL DEFAULT 'HTTP Proxy',
     pqc_cipher      TEXT NOT NULL DEFAULT 'X25519MLKEM768',
     detail_scrubbed TEXT NOT NULL DEFAULT '',
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE gateway_access_logs
+    ADD COLUMN IF NOT EXISTS upstream TEXT NOT NULL DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS idx_access_logs_created_at
     ON gateway_access_logs (created_at DESC);

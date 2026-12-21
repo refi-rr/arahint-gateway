@@ -456,11 +456,11 @@ impl HostDatastores {
             .service_id
             .as_deref()
             .and_then(|s| Uuid::parse_str(s).ok());
-        let _ = sqlx::query(
+        if let Err(err) = sqlx::query(
             r#"
             INSERT INTO gateway_access_logs (
                 trace_id, service_id, tenant_slug, route_template, method, path,
-                status, latency_ms, upstream_node, entrypoint, pqc_cipher, detail_scrubbed
+                status, latency_ms, upstream, entrypoint, pqc_cipher, detail_scrubbed
             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             "#,
         )
@@ -477,6 +477,9 @@ impl HostDatastores {
         .bind(&rec.pqc_cipher)
         .bind(&rec.detail_scrubbed)
         .execute(pool)
-        .await;
+        .await
+        {
+            warn!("Failed to persist gateway_access_logs row: {}", err);
+        }
     }
 }

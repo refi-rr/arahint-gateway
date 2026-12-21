@@ -499,9 +499,40 @@ var rawGatewayDataPlaneUrl = stripOuterQuotes(
 ).replace(/\/+$/, "");
 var gatewayDataPlaneUrl = /^https?:\/\//i.test(rawGatewayDataPlaneUrl) ? rawGatewayDataPlaneUrl : gatewayPublicUrl;
 var rawGatewayAdminUrl = stripOuterQuotes(
-  process.env.GATEWAY_ADMIN_URL || "http://host.docker.internal:8132"
+  process.env.GATEWAY_ADMIN_URL || "http://aegisgate-gateway:9090"
 ).replace(/\/+$/, "");
-var gatewayAdminUrl = /^https?:\/\//i.test(rawGatewayAdminUrl) ? rawGatewayAdminUrl : "http://host.docker.internal:8132";
+var gatewayAdminUrl = /^https?:\/\//i.test(rawGatewayAdminUrl) ? rawGatewayAdminUrl : "http://aegisgate-gateway:9090";
+var gatewayAdminCandidates = Array.from(
+  new Set(
+    [
+      gatewayAdminUrl,
+      /host\.docker\.internal/i.test(gatewayAdminUrl) ? "http://aegisgate-gateway:9090" : ""
+    ].filter(Boolean)
+  )
+);
+async function fetchGatewayAdmin(pathname, timeoutMs = 2e3) {
+  const tryOne = async (base) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const resp = await fetch(`${base}${pathname}`, { signal: ctrl.signal });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return resp;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  if (gatewayAdminCandidates.length === 1) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      return await fetch(`${gatewayAdminCandidates[0]}${pathname}`, { signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return Promise.any(gatewayAdminCandidates.map((base) => tryOne(base)));
+}
 var configuredJwtSecret = stripOuterQuotes(process.env.AEGIS_JWT_HS256_SECRET || "");
 var oauthJwtSecretConfigured = configuredJwtSecret.length >= 16;
 var oauthJwtSecretBytes = oauthJwtSecretConfigured ? Buffer.from(configuredJwtSecret, "utf8") : crypto2.randomBytes(32);
@@ -678,6 +709,8 @@ CREATE TABLE IF NOT EXISTS gateway_access_logs (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE gateway_access_logs ADD COLUMN IF NOT EXISTS upstream TEXT NOT NULL DEFAULT '';
+
 CREATE INDEX IF NOT EXISTS idx_access_logs_created_at
     ON gateway_access_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_access_logs_service_created
@@ -723,9 +756,10 @@ async function ensureSchemaReady() {
            AND (
              (table_name = 'api_services' AND column_name IN ('description', 'rate_limit_burst', 'pqc_cipher_suite', 'routes_json', 'owner_uid', 'ui_config_json'))
              OR (table_name = 'control_plane_oauth_clients' AND column_name = 'secret_hash')
+             OR (table_name = 'gateway_access_logs' AND column_name = 'upstream')
            )`
       );
-      if (!existing.rows[0]?.missing && Number(colCheck.rows[0]?.cnt || "0") === 7) {
+      if (!existing.rows[0]?.missing && Number(colCheck.rows[0]?.cnt || "0") === 8) {
         pgSchemaReady = true;
         lastPgError = null;
         console.log("[aegisgate-cp] PostgreSQL schema already present (Single Source of Truth active)");
@@ -1147,9 +1181,15 @@ async function startServer() {
         clearTimeout(timer);
       }
     };
+    const probeAdmin = async () => {
+      const results = await Promise.all(
+        gatewayAdminCandidates.map((base) => probeTarget(`${base}/readyz`))
+      );
+      return results.find((r) => r.reachable) || results[0];
+    };
     const [dataPlane, admin] = await Promise.all([
       probeTarget(`${gatewayDataPlaneUrl}/healthz`),
-      probeTarget(`${gatewayAdminUrl}/readyz`)
+      probeAdmin()
     ]);
     res.json({
       dataPlane,
@@ -2087,20 +2127,11 @@ async function startServer() {
       };
       let configChecksum = "";
       let adminStatus = "unreachable";
-      const fetchWithTimeout = async (url) => {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 2e3);
-        try {
-          return await fetch(url, { signal: ctrl.signal });
-        } finally {
-          clearTimeout(timer);
-        }
-      };
       try {
         const [metricsRes, readyRes, versionRes] = await Promise.all([
-          fetchWithTimeout(`${gatewayAdminUrl}/metrics`),
-          fetchWithTimeout(`${gatewayAdminUrl}/readyz`).catch(() => null),
-          fetchWithTimeout(`${gatewayAdminUrl}/config/version`).catch(() => null)
+          fetchGatewayAdmin("/metrics", 2e3),
+          fetchGatewayAdmin("/readyz", 2e3).catch(() => null),
+          fetchGatewayAdmin("/config/version", 2e3).catch(() => null)
         ]);
         if (metricsRes.ok) {
           const text = await metricsRes.text();
