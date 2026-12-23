@@ -246,3 +246,32 @@ Pada Data Plane, kelemahan utama ada di **penentuan client IP** (hardcoded loopb
 ### File yang Diubah
 - `.github/workflows/build-and-push.yml` (guard step + pre-check image stage 6)
 - `README.md` (perintah deploy manual + narasi CI/CD)
+
+---
+
+## Triage Gitleaks — Secret Scan Blocking (24 Desember 2026)
+
+Gitleaks (`--exit-code 1`) awalnya gagal dengan 6 temuan di history. Triage per temuan:
+
+| # | Rule | File:Line | Temuan | Verdict | Dasar |
+| --- | --- | --- | --- | --- | --- |
+| 1 | generic-api-key | `.env.example:39` | `AEGIS_JWT_HS256_SECRET="REPLACE_WITH_SAME_32_BYTE_SECRET..."` | ✅ FP | Placeholder template, bukan secret. |
+| 2 | generic-api-key | `src/utils/realRuntimeHelpers.test.ts:14` | `secret = 'ag_sec_0123456789abcdef...'` | ✅ FP | Fixture unit test format `sha256_salted_v1`. |
+| 3 | gcp-api-key | `firebase-applet-config.json:4` | `apiKey: "AIzaSy..."` | ⚠️ ACCEPTED | Firebase **Web** API key = identifier publik yang memang tertanam di bundle SPA. Wajib dikunci via Firebase Security Rules + GCP API key restrictions. |
+| 4 | generic-api-key | `src/data/policyCatalog.ts:261` | `minKeyExchange: 'X25519MLKEM768'` | ✅ FP | Nama field mengandung "Key" + nilai cipher memicu heuristik entropi. |
+| 5 | generic-api-key | `src/utils/canvasGenerator.ts:162` | `minKeyExchange: 'X25519MLKEM768'` | ✅ FP | Idem. |
+| 6 | generic-api-key | `src/data/seedData.ts:440` | `minKeyExchange: 'X25519MLKEM768'` | ✅ FP | Idem. |
+
+**Mitigasi:** `.gitleaksignore` berisi 6 fingerprint `commit:file:rule:line` (presisi per temuan historis, dengan komentar alasan). Tidak ada allowlist path/regex global, sehingga secret baru di file mana pun tetap terdeteksi. Workflow tetap memakai default ruleset (`detect --source=/repo`); gitleaks otomatis membaca `.gitleaksignore` di root source.
+
+**Verifikasi lokal (gitleaks v8.30.1):**
+- Scan repo penuh (30 commit) dengan `.gitleaksignore` → `no leaks found` (exit 0), baik dari root repo maupun cwd lain (simulasi container `--source=/repo`).
+- Negative test: repo dummy berisi `OPENAI_API_KEY="sk-proj-..."` → tetap terdeteksi (`leaks found: 1`) → rule asli tidak ikut termatikan.
+
+**Catatan:** fingerprint terikat ke commit historis. Jika baris FP yang sama muncul lagi di commit baru (mis. baris `minKeyExchange` diubah), tambahkan fingerprint barunya ke `.gitleaksignore` — bukan dengan melonggarkan rule.
+
+**Action item non-kode (L-5):** batasi Firebase Web API key (HTTP referrer + API restrictions di GCP Console), dan pertimbangkan memindahkan `firebase-applet-config.json` ke env build-time.
+
+### File yang Diubah
+- `.gitleaksignore` (baru, 6 fingerprint)
+- `.github/workflows/build-and-push.yml` (tetap default config; tanpa flag tambahan)
