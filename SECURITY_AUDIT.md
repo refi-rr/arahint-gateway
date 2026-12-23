@@ -255,12 +255,12 @@ Gitleaks (`--exit-code 1`) awalnya gagal dengan 6 temuan di history. Triage per 
 
 | # | Rule | File:Line | Temuan | Verdict | Dasar |
 | --- | --- | --- | --- | --- | --- |
-| 1 | generic-api-key | `.env.example:39` | `AEGIS_JWT_HS256_SECRET="REPLACE_WITH_SAME_32_BYTE_SECRET..."` | ✅ FP | Placeholder template, bukan secret. |
-| 2 | generic-api-key | `src/utils/realRuntimeHelpers.test.ts:14` | `secret = 'ag_sec_0123456789abcdef...'` | ✅ FP | Fixture unit test format `sha256_salted_v1`. |
-| 3 | gcp-api-key | `firebase-applet-config.json:4` | `apiKey: "AIzaSy..."` | ⚠️ ACCEPTED | Firebase **Web** API key = identifier publik yang memang tertanam di bundle SPA. Wajib dikunci via Firebase Security Rules + GCP API key restrictions. |
-| 4 | generic-api-key | `src/data/policyCatalog.ts:261` | `minKeyExchange: 'X25519MLKEM768'` | ✅ FP | Nama field mengandung "Key" + nilai cipher memicu heuristik entropi. |
-| 5 | generic-api-key | `src/utils/canvasGenerator.ts:162` | `minKeyExchange: 'X25519MLKEM768'` | ✅ FP | Idem. |
-| 6 | generic-api-key | `src/data/seedData.ts:440` | `minKeyExchange: 'X25519MLKEM768'` | ✅ FP | Idem. |
+| 1 | generic-api-key | `.env.example:39` | placeholder `REPLACE_WITH_*` pada `AEGIS_JWT_HS256_SECRET` | ✅ FP | Placeholder template, bukan secret. |
+| 2 | generic-api-key | `src/utils/realRuntimeHelpers.test.ts:14` | fixture `ag_sec_<32 hex>` | ✅ FP | Fixture unit test format `sha256_salted_v1`. |
+| 3 | gcp-api-key | `firebase-applet-config.json:4` | nilai `apiKey` Firebase Web (`AIza…`, dipotong) | ⚠️ ACCEPTED | Firebase **Web** API key = identifier publik yang memang tertanam di bundle SPA. Wajib dikunci via Firebase Security Rules + GCP API key restrictions. |
+| 4 | generic-api-key | `src/data/policyCatalog.ts:261` | field `minKeyExchange` berisi label cipher `X25519MLKEM768` | ✅ FP | Nama field mengandung "Key" + nilai cipher memicu heuristik entropi. |
+| 5 | generic-api-key | `src/utils/canvasGenerator.ts:162` | field `minKeyExchange` berisi label cipher `X25519MLKEM768` | ✅ FP | Idem. |
+| 6 | generic-api-key | `src/data/seedData.ts:440` | field `minKeyExchange` berisi label cipher `X25519MLKEM768` | ✅ FP | Idem. |
 
 **Mitigasi:** `.gitleaksignore` berisi 6 fingerprint `commit:file:rule:line` (presisi per temuan historis, dengan komentar alasan). Tidak ada allowlist path/regex global, sehingga secret baru di file mana pun tetap terdeteksi. Workflow tetap memakai default ruleset (`detect --source=/repo`); gitleaks otomatis membaca `.gitleaksignore` di root source.
 

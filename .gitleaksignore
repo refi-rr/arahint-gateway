@@ -8,7 +8,15 @@
 # 3) Firebase Web API key = public client identifier baked into the SPA bundle by design
 #    (protect via Firebase Security Rules + GCP API key restrictions; L-5)
 e418993004ce72d3e80e83d023b92011d572f5cc:firebase-applet-config.json:gcp-api-key:4
-# 4-6) PQC identifier `minKeyExchange: 'X25519MLKEM768'` triggers generic-api-key entropy heuristic
+# 4-6) PQC cipher identifiers (minKeyExchange / MLKEM label) trigger generic-api-key entropy heuristic
 e418993004ce72d3e80e83d023b92011d572f5cc:src/data/policyCatalog.ts:generic-api-key:261
 e418993004ce72d3e80e83d023b92011d572f5cc:src/utils/canvasGenerator.ts:generic-api-key:162
 e418993004ce72d3e80e83d023b92011d572f5cc:src/data/seedData.ts:generic-api-key:440
+
+# Triage documentation commit a97db1f (quotes the triaged examples above before redaction)
+a97db1fa661ada60b5f6fc58710ccf16fc3f1ff4:.gitleaksignore:generic-api-key:11
+a97db1fa661ada60b5f6fc58710ccf16fc3f1ff4:SECURITY_AUDIT.md:generic-api-key:258
+a97db1fa661ada60b5f6fc58710ccf16fc3f1ff4:SECURITY_AUDIT.md:generic-api-key:259
+a97db1fa661ada60b5f6fc58710ccf16fc3f1ff4:SECURITY_AUDIT.md:generic-api-key:261
+a97db1fa661ada60b5f6fc58710ccf16fc3f1ff4:SECURITY_AUDIT.md:generic-api-key:262
+a97db1fa661ada60b5f6fc58710ccf16fc3f1ff4:SECURITY_AUDIT.md:generic-api-key:263
