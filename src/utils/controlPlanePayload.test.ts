@@ -22,6 +22,17 @@ test('deriveUpstreamPoolEntry extracts Pingora host:port cleanly from URLs', () 
   assert.equal(deriveUpstreamPoolEntry(''), null);
 });
 
+test('deriveUpstreamPoolEntry blocks SSRF targets (loopback, private, link-local, metadata)', () => {
+  assert.equal(deriveUpstreamPoolEntry('http://127.0.0.1:8080'), null);
+  assert.equal(deriveUpstreamPoolEntry('http://localhost:8080'), null);
+  assert.equal(deriveUpstreamPoolEntry('http://10.0.0.5:9000'), null);
+  assert.equal(deriveUpstreamPoolEntry('http://172.16.4.2:9000'), null);
+  assert.equal(deriveUpstreamPoolEntry('http://192.168.1.10:9000'), null);
+  assert.equal(deriveUpstreamPoolEntry('http://169.254.169.254/latest/meta-data'), null);
+  assert.equal(deriveUpstreamPoolEntry('http://[::1]:8080'), null);
+  assert.equal(deriveUpstreamPoolEntry('http://[fd00::1]:8080'), null);
+});
+
 test('normalizeSlug and normalizeContextPath produce safe gateway paths', () => {
   assert.equal(normalizeSlug('OneMarket API v2!'), 'onemarket-api-v2');
   assert.equal(normalizeSlug('   ', 'fallback'), 'fallback');
@@ -71,6 +82,10 @@ test('resolveServerRole enforces Google SSO strict readonly and password admin R
   );
   assert.deepEqual(
     resolveServerRole({ signInProvider: 'password', emailVerified: true, isRegisteredAdmin: false }),
+    { role: 'readonly', provider: 'password', canMutate: false }
+  );
+  assert.deepEqual(
+    resolveServerRole({ signInProvider: 'password', emailVerified: false, isRegisteredAdmin: true }),
     { role: 'readonly', provider: 'password', canMutate: false }
   );
 });

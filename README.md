@@ -18,13 +18,13 @@
 | --- | --- |
 | **Path Normalization & Anti-Smuggling** | Rejects `..`, `%2e%2e`, null bytes, duplicate `Content-Length`, and conflicting `Transfer-Encoding` before auth/routing. |
 | **JWT JWKS Cache & Instant Revocation** | Verifies RS256/ES256/HS256 tokens using cached JWKS keys (`AEGIS_JWKS_URL`) and checks revoked `jti`/`sub` entries in real time. |
-| **Signed Internal Identity Headers** | Strips client-spoofed `X-Internal-*` headers and injects HMAC-signed `X-Internal-Tenant`, `X-Internal-Subject`, and `X-Internal-Sig` for backends. |
-| **BI SNAP / B2B HMAC-SHA512** | Optional timestamp-windowed HMAC-SHA512 signature verification (`X-SIGNATURE`, `X-TIMESTAMP`) with replay protection. |
-| **Mobile App Attestation (Android & iOS)** | Verifies **Google Play Integrity API** (`PLAY_RECOGNIZED`, APK SHA-256 cert, `MEETS_STRONG_INTEGRITY`) and **Apple App Attest** (`TeamID.BundleID` RP hash, monotonic counter) with single-use Host Redis nonces (`GET /_aegis/attestation/challenge`). |
-| **UU PDP PII Log Scrubbing** | Automatically redacts `Authorization` tokens, API keys, Indonesian **NIK (16 digits)**, **NPWP**, credit card PANs, and phone numbers in logs. |
-| **NAT-Safe Rate Limiting (Host Redis)** | Atomic Lua sliding-window counters keyed by `jwt_sub + tenant`, `api_key`, or `tenant_service` (never penalizing shared office/campus NAT IPs). |
+| **Signed Internal Identity Headers** | Strips client-spoofed identity headers (`X-Tenant-Id`, `X-Verified-Sub`, `X-Aegis-Internal-Sig`, `X-Client-Cert-*`) and injects HMAC-signed `X-Tenant-Id`, `X-Verified-Sub`, and `X-Aegis-Internal-Sig` for backends. |
+| **BI SNAP / B2B HMAC-SHA512** | Optional HMAC-SHA512 verification (`X-Signature`, mandatory `X-Timestamp`) over `method\npath\nquery\nbody_sha256\ntimestamp` (`X-Body-SHA256` header) with single-use Redis `SET NX EX` replay protection. |
+| **Mobile App Attestation (Android & iOS)** | Verifies **Google Play Integrity API** (`PLAY_RECOGNIZED`, APK SHA-256 cert, `MEETS_STRONG_INTEGRITY`) with single-use Host Redis nonces (`GET /_aegis/attestation/challenge`). **Apple App Attest is fail-closed**: assertions are rejected until full COSE signature verification against the registered attestation key is implemented. |
+| **UU PDP PII Log Scrubbing** | Automatically redacts `Authorization` tokens, Indonesian **NIK (16 digits)** and **NPWP** in access-log paths/details (credit card PAN and phone-number patterns are not scrubbed yet). |
+| **NAT-Safe Rate Limiting (Host Redis)** | Atomic Lua per-minute fixed-window counters (INCR + EXPIRE in one script) keyed by `jwt_sub + tenant`, hashed `api_key`, or `tenant_service` (never penalizing shared office/campus NAT IPs). |
 | **Redis Outage Fail-Open / Fail-Closed** | Configurable per API: `fail_open` falls back to local in-memory quota; `fail_closed` returns strict `503` RFC 9457 Problem Details for payment/core APIs. |
-| **Per-Upstream Circuit Breaker & Timeouts** | Distinct `connect`, `read`, and `write` timeouts, automatic circuit open/half-open recovery, and **Safe Retry Guard** (retries `GET`/`HEAD`/`OPTIONS` or `POST` only with `Idempotency-Key`). |
+| **Per-Upstream Circuit Breaker & Timeouts** | Distinct `connect`, `read`, and `write` timeouts, automatic circuit open/half-open recovery, and **Safe Retry Guard** (tags retry-safe requests with `X-Aegis-Retry-Safe`; active upstream retries are not performed by the proxy). |
 | **RFC 9457 Problem Details** | Standardized `application/problem+json` error envelopes with `trace_id`, `instance`, and zero stack-trace leakage. |
 | **Day-2 Ops Governance** | Emergency **Kill-Switch**, **Dry-Run Diff**, **Maker-Checker (Four-Eyes)** approval workflow, and **1-Click Rollback (`N-1`)**. |
 
@@ -150,8 +150,8 @@ Copy `.env.example` to `.env` (or pass `AEGIS_ENV_FILE=/etc/aegisgate/gateway.en
 ```bash
 cp .env.example .env
 # Edit .env with your Host PostgreSQL, Host Redis, and security secrets
-docker compose pull
-docker compose up -d
+# Images are shipped from the CI runner via `docker load` — never build or pull on the server.
+docker compose up -d --no-build --pull never
 ```
 
 - **BE (Rust API Gateway — port `8131`, optional PQC TLS `8443`)**: Entry point for all runtime API traffic (Web FE, Mobile Android/iOS, Partner Open API).
@@ -162,7 +162,7 @@ docker compose up -d
 
 ## CI/CD via GitHub Actions Runner
 
-`.github/workflows/build-and-push.yml` compiles the Rust binary (`gateway-rust/`) and React Dashboard (`dist/`) on GitHub-hosted runners using Docker Buildx + GHA layer caching, then pushes separate container images to GitHub Container Registry (`ghcr.io`). Production servers only run `docker pull` and `docker run` with zero Rust toolchain footprint.
+`.github/workflows/build-and-push.yml` compiles the Rust binary (`gateway-rust/`) and React Dashboard (`dist/`) on GitHub-hosted runners, scans the resulting images with Trivy, ships them over SSH (`docker save | gzip` → `docker load`), and runs `docker compose up --no-build --pull never` on the server. Production servers never build images and never need a Rust/Node toolchain.
 
 ---
 

@@ -8,6 +8,7 @@ use pingora_http::{RequestHeader, ResponseHeader};
 use pingora_limits::rate::Rate;
 use pingora_proxy::{ProxyHttp, Session};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -29,10 +30,16 @@ use crate::resilience::{
 };
 use crate::security::{
     build_rfc9457_body, check_json_threat, enforce_tenant_anti_spoofing, is_ip_allowed,
-    normalize_request_path, resolve_client_ip, sign_internal_identity_context,
+    normalize_request_path, resolve_client_ip, scrub_pii, sign_internal_identity_context,
     verify_hmac_snap_signature, JwtVerifier, MobileAttestationPolicy, MobileAttestationVerifier,
 };
 use crate::storage::HostDatastores;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
 
 fn default_retry_after() -> u32 { 120 }
 fn default_rl_strategy() -> String { "jwt_sub_tenant".to_string() }
@@ -243,6 +250,10 @@ pub struct ProxyContext {
     pub applied_policies: Vec<String>,
     pub verified_client_dn: Option<String>,
     pub verified_client_fp: Option<String>,
+    /// H-1: real client IP resolved from the downstream socket (+ trusted XFF chain).
+    pub client_ip: Option<IpAddr>,
+    /// H-3: body SHA-256 declared by the client inside the signed HMAC-SNAP canonical string.
+    pub hmac_body_sha256: Option<String>,
 }
 
 pub struct AegisGatewayProxy {
@@ -326,7 +337,16 @@ impl AegisGatewayProxy {
         let cfg = self.config.load();
         cfg.routes
             .iter()
-            .find(|r| normalized_path.starts_with(&r.path_prefix))
+            .find(|r| {
+                // M-7: match on path segment boundaries so "/api" never matches "/apievil".
+                let prefix = r.path_prefix.trim_end_matches('/');
+                prefix.is_empty()
+                    || normalized_path == prefix
+                    || normalized_path
+                        .strip_prefix(prefix)
+                        .map(|rest| rest.starts_with('/'))
+                        .unwrap_or(false)
+            })
             .cloned()
     }
 
@@ -388,6 +408,8 @@ impl ProxyHttp for AegisGatewayProxy {
             applied_policies: Vec::new(),
             verified_client_dn: None,
             verified_client_fp: None,
+            client_ip: None,
+            hmac_body_sha256: None,
         }
     }
 
@@ -395,7 +417,13 @@ impl ProxyHttp for AegisGatewayProxy {
         let req_hdr = session.req_header();
         ctx.method = req_hdr.method.as_str().to_string();
         if let Some(incoming_id) = req_hdr.headers.get("x-request-id").and_then(|v| v.to_str().ok()) {
-            if incoming_id.len() <= 64 {
+            // L-1: only accept a bounded, safe charset from clients (prevents log/header injection).
+            if incoming_id.len() <= 64
+                && !incoming_id.is_empty()
+                && incoming_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+            {
                 ctx.trace_id = incoming_id.to_string();
             }
         }
@@ -431,6 +459,36 @@ impl ProxyHttp for AegisGatewayProxy {
 
         // Built-in Mobile App Attestation Challenge Nonce Endpoint (single-use Redis TTL)
         if normalized == "/_aegis/attestation/challenge" && ctx.method == "GET" {
+            // M-6: throttle unauthenticated nonce issuance per client IP.
+            let challenge_peer = session
+                .client_addr()
+                .and_then(|a| a.as_inet())
+                .map(|sa| sa.ip())
+                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            let challenge_xff = req_hdr
+                .headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok());
+            let challenge_ip =
+                resolve_client_ip(challenge_peer, challenge_xff, &self.trusted_proxies);
+            let challenge_bucket = format!("attest:challenge:{}", challenge_ip);
+            let challenge_count = match self.datastores.check_redis_rate_limit(&challenge_bucket).await {
+                Some(c) => c,
+                None => self.rate_limiter.observe(&challenge_bucket, 1),
+            };
+            if challenge_count > 60 {
+                return self
+                    .send_problem(
+                        session,
+                        ctx,
+                        429,
+                        "rate-limit-exceeded",
+                        "Too Many Requests",
+                        "Too many attestation challenge requests from this client IP",
+                        &[("Retry-After", "60".to_string())],
+                    )
+                    .await;
+            }
             let nonce = format!("att_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
             let ttl_sec: u64 = 180;
             let _ = self.datastores.issue_attestation_nonce(&nonce, ttl_sec).await;
@@ -742,6 +800,19 @@ impl ProxyHttp for AegisGatewayProxy {
                 get("x-client-cert-fingerprint"),
             )
         };
+        let query_owned: String = session
+            .req_header()
+            .uri
+            .query()
+            .unwrap_or("")
+            .to_string();
+        let hmac_body_sha_owned: Option<String> = session
+            .req_header()
+            .headers
+            .get("x-body-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
 
         // Stage 2b: Client <-> Gateway mTLS Enforcement (verified by Nginx edge TLS terminator)
         // Only enforced when AEGIS_MTLS_PROXY_SECRET is configured so existing routes do not suffer
@@ -795,8 +866,15 @@ impl ProxyHttp for AegisGatewayProxy {
         }
 
         // Stage 4: IP Allowlist/Denylist (honoring X-Forwarded-For only from trusted proxies)
-        let peer_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        // H-1: use the real downstream peer address from Pingora instead of a hardcoded loopback
+        // address, so X-Forwarded-For is only honored when the actual TCP peer is a trusted proxy.
+        let peer_ip = session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|sa| sa.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let client_ip = resolve_client_ip(peer_ip, xff_owned.as_deref(), &self.trusted_proxies);
+        ctx.client_ip = Some(client_ip);
         if !is_ip_allowed(client_ip, &route.ip_allowlist_cidrs, &route.ip_denylist_cidrs) {
             return self
                 .send_problem(
@@ -836,18 +914,35 @@ impl ProxyHttp for AegisGatewayProxy {
             if let Some(bearer) = auth_hdr.as_deref().and_then(|v| v.strip_prefix("Bearer ")) {
                 match self.jwt_verifier.verify_bearer(bearer).await {
                     Ok(claims) => {
-                        if self.datastores.is_token_revoked(claims.jti.as_deref(), &claims.sub).await {
-                            return self
-                                .send_problem(
-                                    session,
-                                    ctx,
-                                    401,
-                                    "token-revoked",
-                                    "Unauthorized",
-                                    "Access token has been revoked",
-                                    &[],
-                                )
-                                .await;
+                        // H-5: is_token_revoked returns None when Redis failed -> fail closed.
+                        match self.datastores.is_token_revoked(claims.jti.as_deref(), &claims.sub).await {
+                            Some(true) => {
+                                return self
+                                    .send_problem(
+                                        session,
+                                        ctx,
+                                        401,
+                                        "token-revoked",
+                                        "Unauthorized",
+                                        "Access token has been revoked",
+                                        &[],
+                                    )
+                                    .await;
+                            }
+                            None => {
+                                return self
+                                    .send_problem(
+                                        session,
+                                        ctx,
+                                        503,
+                                        "revocation-store-unavailable",
+                                        "Service Unavailable",
+                                        "Token revocation store unavailable; refusing request (fail-closed)",
+                                        &[("Retry-After", "5".to_string())],
+                                    )
+                                    .await;
+                            }
+                            Some(false) => {}
                         }
                         if let Err(err) = enforce_tenant_anti_spoofing(
                             &route.tenant_slug,
@@ -870,7 +965,9 @@ impl ProxyHttp for AegisGatewayProxy {
                 }
             } else if let Some(raw_key) = api_key_hdr.as_deref() {
                 if self.datastores.verify_api_key(raw_key, &route.tenant_slug).await {
-                    ctx.verified_sub = format!("apikey:{}", &raw_key[..raw_key.len().min(8)]);
+                    // M-4: bucket/identity by the full SHA-256 of the key instead of its first
+                    // 8 characters (which are identical for every issued ag_key_* credential).
+                    ctx.verified_sub = format!("apikey:{}", sha256_hex(raw_key.as_bytes()));
                     authenticated = true;
                 }
             }
@@ -907,7 +1004,16 @@ impl ProxyHttp for AegisGatewayProxy {
                     )
                     .await;
             };
-            let string_to_sign = format!("{}:{}:{}", ctx.method, normalized, ts.unwrap_or_default());
+            // H-3: sign method, normalized path, query string, SHA-256 of the body and timestamp
+            // so query/body tampering invalidates the signature. X-Timestamp is mandatory.
+            let string_to_sign = format!(
+                "{}\n{}\n{}\n{}\n{}",
+                ctx.method,
+                normalized,
+                query_owned,
+                hmac_body_sha_owned.as_deref().unwrap_or(""),
+                ts.unwrap_or_default()
+            );
             match sig {
                 Some(provided) => {
                     if let Err(err) = verify_hmac_snap_signature(
@@ -922,6 +1028,40 @@ impl ProxyHttp for AegisGatewayProxy {
                             .send_problem(session, ctx, 401, "hmac-verification-failed", "Unauthorized", err, &[])
                             .await;
                     }
+                    // H-3: single-use replay guard keyed by the signature + timestamp.
+                    let replay_key = sha256_hex(format!("{}:{}", provided, ts.unwrap_or_default()).as_bytes());
+                    let replay_ttl = (route.hmac_timestamp_window_sec.max(60) as u64) * 2;
+                    match self.datastores.claim_hmac_replay(&replay_key, replay_ttl).await {
+                        Some(true) => {}
+                        Some(false) => {
+                            return self
+                                .send_problem(
+                                    session,
+                                    ctx,
+                                    401,
+                                    "hmac-replay-detected",
+                                    "Unauthorized",
+                                    "Duplicate signed request detected (replay)",
+                                    &[],
+                                )
+                                .await;
+                        }
+                        None if route.redis_fail_mode == "fail_closed" => {
+                            return self
+                                .send_problem(
+                                    session,
+                                    ctx,
+                                    503,
+                                    "hmac-replay-store-unavailable",
+                                    "Service Unavailable",
+                                    "Replay protection store unavailable under fail-closed policy",
+                                    &[("Retry-After", "5".to_string())],
+                                )
+                                .await;
+                        }
+                        None => {}
+                    }
+                    ctx.hmac_body_sha256 = hmac_body_sha_owned.clone();
                 }
                 None => {
                     return self
@@ -1024,7 +1164,10 @@ impl ProxyHttp for AegisGatewayProxy {
             let idem_key = idem_key_owned.as_deref();
             match idem_key {
                 Some(key) if !key.trim().is_empty() => {
-                    match self.datastores.claim_idempotency_key(&route.tenant_slug, key, 86400).await {
+                    // M-15: scope the idempotency key to the authenticated subject as well so
+                    // two different clients cannot collide/consume each other's keys.
+                    let scoped_key = format!("{}:{}", ctx.verified_sub, key.trim());
+                    match self.datastores.claim_idempotency_key(&route.tenant_slug, &scoped_key, 86400).await {
                         Some(true) => {}
                         Some(false) => {
                             return self
@@ -1118,21 +1261,12 @@ impl ProxyHttp for AegisGatewayProxy {
                 .await;
         }
 
-        // Stage 9: Optional Host Redis GET Response Cache Lookup
-        if ctx.method == "GET" && route.response_cache_ttl_sec > 0 {
-            let cache_key = format!("aegis:cache:{}:{}", route.tenant_slug, normalized);
-            if let Some(cached_body) = self.datastores.get_cached_response(&cache_key).await {
-                let mut resp = ResponseHeader::build(200, None)?;
-                resp.insert_header("Content-Type", "application/json; charset=utf-8")?;
-                resp.insert_header("X-Cache", "HIT")?;
-                resp.insert_header("X-Request-Id", ctx.trace_id.as_str())?;
-                resp.insert_header("Content-Length", cached_body.len().to_string())?;
-                session.write_response_header(Box::new(resp), false).await?;
-                session.write_response_body(Some(Bytes::from(cached_body)), true).await?;
-                return Ok(true);
-            }
-            ctx.cache_key = Some(cache_key);
-        }
+        // Stage 9: Response cache is intentionally disabled.
+        // M-5: the previous lookup used a cache key of only `tenant:path` (no query string, no
+        // subject identity) and nothing ever wrote to the cache. Serving such a key would leak
+        // one user's response to another, so the lookup was removed until a safe implementation
+        // (key = tenant + route + query + verified subject) exists.
+        ctx.cache_key = None;
 
         ctx.remaining_quota = (route.rate_limit_rpm - curr_rate).max(0);
         ctx.matched_route = Some(route);
@@ -1195,6 +1329,22 @@ impl ProxyHttp for AegisGatewayProxy {
                     *body = Some(Bytes::from(transformed));
                 }
             }
+
+            // H-3: verify the signed body digest once the full request body is buffered.
+            if end_of_stream && route.hmac_snap_enabled {
+                let declared = ctx.hmac_body_sha256.clone().unwrap_or_default();
+                let actual = sha256_hex(&ctx.buffered_req_body);
+                let mismatch = if declared.is_empty() {
+                    !ctx.buffered_req_body.is_empty()
+                } else {
+                    declared.len() != actual.len()
+                        || !bool::from(declared.as_bytes().ct_eq(actual.as_bytes()))
+                };
+                if mismatch {
+                    let _ = session.respond_error(401).await;
+                    return Ok(());
+                }
+            }
         }
         Ok(())
     }
@@ -1255,10 +1405,19 @@ impl ProxyHttp for AegisGatewayProxy {
             upstream_request.remove_header(spoofable);
         }
 
+        // L-3: never forward client-controlled forwarding headers to the upstream.
+        upstream_request.remove_header("forwarded");
+        upstream_request.remove_header("x-forwarded-for");
+        upstream_request.remove_header("x-real-ip");
+        if let Some(ip) = ctx.client_ip {
+            let _ = upstream_request.insert_header("X-Forwarded-For", ip.to_string());
+        }
+
         if let Some(route) = &ctx.matched_route {
             // Strip gateway context_path prefix so upstream receives its real relative endpoint path
+            // M-7: forward the normalized path (never the raw client path) to the upstream.
             let stripped_path = strip_context_prefix(
-                upstream_request.uri.path(),
+                &ctx.normalized_path,
                 &route.path_prefix,
                 &route.upstream_base_url,
             );
@@ -1523,6 +1682,7 @@ impl ProxyHttp for AegisGatewayProxy {
             ),
             None => (None, "unknown".to_string(), "/unmatched".to_string(), true),
         };
+        let scrubbed_path = scrub_pii(&ctx.normalized_path);
         self.metrics.observe_request(&tenant, &template, effective_status);
         self.audit_logger.enqueue(
             AccessLogRecord {
@@ -1531,7 +1691,7 @@ impl ProxyHttp for AegisGatewayProxy {
                 tenant,
                 route_template: template,
                 method: ctx.method.clone(),
-                path: ctx.normalized_path.clone(),
+                path: scrubbed_path.clone(),
                 status: effective_status,
                 latency_ms: ctx.started_at.elapsed().as_millis() as u64,
                 upstream: ctx.selected_upstream.clone(),
@@ -1540,7 +1700,7 @@ impl ProxyHttp for AegisGatewayProxy {
                 detail_scrubbed: format!(
                     "sub={} path={} policies={}",
                     ctx.verified_sub,
-                    ctx.normalized_path,
+                    scrubbed_path,
                     if ctx.applied_policies.is_empty() {
                         "none".to_string()
                     } else {

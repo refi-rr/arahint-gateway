@@ -98,6 +98,42 @@ export function pqcCipherLabelForProfile(profile: PqcProfile): string {
 }
 
 /**
+ * M-10: SSRF guard for upstream targets. Blocks loopback, RFC1918 private, link-local,
+ * CGNAT, multicast and IPv6 ULA/link-local literals plus localhost hostnames. Operators that
+ * genuinely proxy to private networks must opt in with AEGIS_ALLOW_PRIVATE_UPSTREAMS=true.
+ */
+export function isBlockedUpstreamHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host) return true;
+  const allowPrivate =
+    typeof process !== 'undefined' && process.env?.AEGIS_ALLOW_PRIVATE_UPSTREAMS === 'true';
+  if (allowPrivate) return false;
+  if (host === 'localhost' || host.endsWith('.localhost') || host === 'localhost.localdomain') {
+    return true;
+  }
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const a = Number(v4[1]);
+    const b = Number(v4[2]);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (host.includes(':')) {
+    if (host === '::' || host === '::1') return true;
+    if (/^f[cd]/.test(host)) return true;
+    if (/^fe[89ab]/.test(host)) return true;
+    if (host.startsWith('::ffff:')) return isBlockedUpstreamHost(host.slice(7));
+    return false;
+  }
+  return false;
+}
+
+/**
  * Extracts a Pingora-ready "host:port" upstream peer string from a full URL
  * or host:port input (never including scheme or path).
  */
@@ -113,6 +149,8 @@ export function deriveUpstreamPoolEntry(upstreamBaseUrl: string): string | null 
     }
     const hostname = parsed.hostname.trim();
     if (!hostname) return null;
+    // M-10: reject internal/metadata targets unless explicitly allowlisted by env.
+    if (isBlockedUpstreamHost(hostname)) return null;
     const defaultPort = parsed.protocol === 'https:' ? '443' : '80';
     const port = parsed.port || defaultPort;
     const hostFormatted = hostname.includes(':') && !hostname.startsWith('[')
@@ -377,7 +415,8 @@ export function resolveServerRole(input: {
   if (input.signInProvider === 'google.com') {
     return { role: 'readonly', provider: 'google', canMutate: false };
   }
-  if (input.signInProvider === 'password' && input.isRegisteredAdmin) {
+  // M-14: a password administrator must have a verified email address.
+  if (input.signInProvider === 'password' && input.isRegisteredAdmin && input.emailVerified === true) {
     return { role: 'admin', provider: 'password', canMutate: true };
   }
   return { role: 'readonly', provider: 'password', canMutate: false };

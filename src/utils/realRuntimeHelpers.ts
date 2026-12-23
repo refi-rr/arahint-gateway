@@ -10,6 +10,10 @@ export interface OAuthSecretHash {
 /**
  * Generates a salted SHA-256 hash using the exact format verified by Rust Pingora:
  * "sha256_salted_v1$<salt_hex>$<sha256_hex(salt_hex + ':' + secret)>"
+ *
+ * L-4: single-round salted SHA-256 is acceptable for 160-bit random client secrets (no brute
+ * force feasibility), but it is not a password KDF. If human-chosen secrets are ever accepted,
+ * switch to Argon2id / scrypt (and keep the Rust verifier in sync).
  */
 export function hashOAuthSecret(secret: string, saltHex?: string): OAuthSecretHash {
   const salt = saltHex && /^[a-f0-9]+$/i.test(saltHex)

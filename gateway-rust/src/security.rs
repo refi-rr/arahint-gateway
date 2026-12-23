@@ -111,10 +111,15 @@ pub fn resolve_client_ip(peer_ip: IpAddr, xff_header: Option<&str>, trusted_prox
     if !is_trusted_proxy {
         return peer_ip;
     }
+    // H-1: walk the X-Forwarded-For chain from the right and return the first hop that is
+    // NOT one of our trusted proxies. A client can prepend arbitrary values on the left, so the
+    // leftmost entry must never be trusted.
     if let Some(xff) = xff_header {
-        if let Some(first_hop) = xff.split(',').next().map(str::trim) {
-            if let Ok(parsed) = first_hop.parse::<IpAddr>() {
-                return parsed;
+        for hop in xff.split(',').map(str::trim).rev() {
+            if let Ok(parsed) = hop.parse::<IpAddr>() {
+                if !trusted_proxies.iter().any(|net| net.contains(&parsed)) {
+                    return parsed;
+                }
             }
         }
     }
@@ -131,7 +136,36 @@ pub fn is_safe_callout_ip(addr: IpAddr) -> bool {
                 && !v4.is_unspecified()
                 && v4.octets() != [169, 254, 169, 254]
         }
-        IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let segs = v6.segments();
+            // Unique local addresses fc00::/7
+            if (segs[0] & 0xfe00) == 0xfc00 {
+                return false;
+            }
+            // Link-local fe80::/10
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return false;
+            }
+            // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) addresses must be
+            // validated with the IPv4 rules to prevent SSRF via mapped loopback/private ranges.
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_safe_callout_ip(IpAddr::V4(mapped));
+            }
+            if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
+            {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_safe_callout_ip(IpAddr::V4(v4));
+            }
+            true
+        }
     }
 }
 
@@ -199,7 +233,10 @@ pub fn verify_hmac_snap_signature(
     max_skew_sec: i64,
     use_sha512: bool,
 ) -> Result<(), &'static str> {
-    if let Some(ts) = timestamp_iso_or_unix {
+    let Some(ts) = timestamp_iso_or_unix else {
+        return Err("Missing X-Timestamp header");
+    };
+    {
         let now = Utc::now().timestamp();
         let parsed_ts = if let Ok(epoch) = ts.parse::<i64>() {
             epoch
@@ -303,8 +340,25 @@ impl JwtVerifier {
 
     pub async fn verify_bearer(&self, token: &str) -> Result<VerifiedJwtClaims, &'static str> {
         let header = decode_header(token).map_err(|_| "Malformed JWT header")?;
+        // M-1: never trust the token header algorithm blindly; allow only asymmetric
+        // algorithms plus HS256 when a shared secret is explicitly configured.
+        let alg_allowed = matches!(
+            header.alg,
+            Algorithm::RS256
+                | Algorithm::RS384
+                | Algorithm::RS512
+                | Algorithm::ES256
+                | Algorithm::ES384
+                | Algorithm::PS256
+                | Algorithm::PS384
+                | Algorithm::PS512
+        ) || (header.alg == Algorithm::HS256 && self.hs256_secret.is_some());
+        if !alg_allowed {
+            return Err("JWT signing algorithm is not allowed");
+        }
         let mut validation = Validation::new(header.alg);
         validation.validate_exp = true;
+        validation.validate_nbf = true;
         if let Some(ref iss) = self.issuer {
             validation.set_issuer(&[iss]);
         }
@@ -347,10 +401,13 @@ pub fn enforce_tenant_anti_spoofing(
     required_scopes: &[String],
     jwt_scope_claim: Option<&str>,
 ) -> Result<(), &'static str> {
-    if let Some(claim_tenant) = jwt_tenant_claim {
-        if !claim_tenant.eq_ignore_ascii_case(route_tenant) {
-            return Err("Token tenant_id claim does not match target tenant route");
-        }
+    // H-2: a token without a tenant_id claim must never be accepted on a
+    // tenant-scoped route (prevents cross-tenant access from external IdP tokens).
+    let Some(claim_tenant) = jwt_tenant_claim else {
+        return Err("Token is missing required tenant_id claim for this tenant-scoped route");
+    };
+    if !claim_tenant.eq_ignore_ascii_case(route_tenant) {
+        return Err("Token tenant_id claim does not match target tenant route");
     }
     if !required_scopes.is_empty() {
         let granted: HashMap<&str, bool> = jwt_scope_claim
@@ -620,12 +677,15 @@ impl MobileAttestationVerifier {
             .and_then(|c| c.parse::<u64>().ok())
             .unwrap_or(auth_counter);
 
-        Ok(AttestationResult {
-            platform: "ios",
-            app_id,
-            nonce: challenge_nonce.to_string(),
-            ios_key_id: Some(key_id.to_string()),
-            ios_counter: Some(effective_counter),
-        })
+        // C-2 (fail-closed): Apple App Attest assertions are COSE-signed CBOR payloads.
+        // Until full signature verification against the registered attestation public key
+        // (plus clientDataHash binding to the challenge) is implemented, NEVER accept an
+        // assertion — otherwise any client could forge these headers and bypass enforcement.
+        let _ = effective_counter;
+        Err(format!(
+            "Apple App Attest signature verification is not implemented on this gateway build; \
+             refusing assertion for app_id={} (fail-closed). Use Android Play Integrity or disable iOS attestation.",
+            app_id
+        ))
     }
 }

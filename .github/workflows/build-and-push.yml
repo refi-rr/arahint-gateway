@@ -39,26 +39,31 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout full history
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
-      - name: Run Gitleaks (Warn Only)
+      # M-13: secret scan is blocking (exit-code 1). Every third-party action is pinned to a
+      # commit SHA and every scanner image to a tag + digest; update them together when bumping.
+      - name: Run Gitleaks (Blocking)
         run: |
-          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:latest \
+          set +e
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
             detect --source=/repo --redact \
             --report-format json --report-path /repo/gitleaks-report.json \
-            --exit-code 0
+            --exit-code 1
+          GITLEAKS_RC=$?
           [ -s gitleaks-report.json ] || echo '[]' > gitleaks-report.json
           COUNT=$(jq length gitleaks-report.json)
           if [ "$COUNT" -gt 0 ]; then
-            echo "::warning title=Secret findings::${COUNT} secret tercatat di artifact gitleaks-report.json"
+            echo "::error title=Secret findings::${COUNT} secret terdeteksi di repository"
             jq -r '.[] | "  \(.RuleID)  \(.File):\(.StartLine)  commit=\(.Commit[0:7])"' gitleaks-report.json
           fi
+          exit "$GITLEAKS_RC"
 
       - name: Upload Gitleaks report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: 1-gitleaks-report-${{ github.run_number }}
           retention-days: 14
@@ -72,10 +77,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Run Semgrep SAST
-        uses: semgrep/semgrep-action@v1
+        uses: semgrep/semgrep-action@713efdd345f3035192eaa63f56867b88e63e4e5d # v1
         with:
           config: >-
             p/security-audit
@@ -91,13 +96,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Run Trivy FS (Vuln & Misconfig)
         run: |
           set -o pipefail
           touch .trivyignore
-          docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/aquasecurity/trivy:latest fs \
+          docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 fs \
             --scanners vuln,misconfig \
             --severity HIGH,CRITICAL \
             --ignore-unfixed \
@@ -106,7 +111,7 @@ jobs:
 
       - name: Upload Trivy FS report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: 3-trivy-fs-report-${{ github.run_number }}
           retention-days: 14
@@ -120,11 +125,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Run PQC Scan
         id: pqc
-        uses: sachhg/pqc-scan@v0.2.2
+        uses: sachhg/pqc-scan@f61a392dc38ba44ebe145f92b6131144de7e0bfe # v0.2.2
         with:
           path: .
           output-sarif: pqc-scan.sarif
@@ -240,7 +245,7 @@ jobs:
 
       - name: Upload PQC reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: 3b-pqc-scan-report-${{ github.run_number }}
           retention-days: 14
@@ -264,7 +269,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Verify Dockerfile paths
         run: |
@@ -273,14 +278,42 @@ jobs:
           test -f "$FE_DOCKERFILE" || { echo "::error::FE_DOCKERFILE tidak ditemukan: $FE_DOCKERFILE"; exit 1; }
           echo ">> Dockerfile terverifikasi: BE=$BE_DOCKERFILE (ctx=$BE_CONTEXT), FE=$FE_DOCKERFILE (ctx=$FE_CONTEXT)"
 
+      # Build hanya boleh terjadi di GitHub Runner. Step ini menggagalkan pipeline jika ada
+      # perubahan yang membuat compose bisa build atau menarik image di server produksi.
+      - name: "Guard: no image build or pull on production server"
+        run: |
+          set -euo pipefail
+          test -f docker-compose.yml || { echo "::error::docker-compose.yml tidak ditemukan"; exit 1; }
+
+          if grep -nE '^[[:space:]]*build:' docker-compose.yml; then
+            echo "::error title=On-server build forbidden::docker-compose.yml mengandung key 'build:' — image harus dibangun di GitHub Runner."
+            exit 1
+          fi
+
+          COMPOSE_UP_LINES=$(grep -nE 'docker[[:space:]]+compose[[:space:]]+up' .github/workflows/build-and-push.yml || true)
+          BAD_NO_BUILD=$(printf '%s\n' "$COMPOSE_UP_LINES" | grep -v -- '--no-build' || true)
+          BAD_NO_PULL=$(printf '%s\n' "$COMPOSE_UP_LINES" | grep -v -- '--pull never' || true)
+          if [ -n "$BAD_NO_BUILD" ] || [ -n "$BAD_NO_PULL" ]; then
+            echo "::error title=On-server build forbidden::setiap 'compose up' di workflow wajib memakai --no-build dan --pull never. Temuan:"
+            printf '%s\n' "$BAD_NO_BUILD" "$BAD_NO_PULL"
+            exit 1
+          fi
+
+          echo ">> OK: compose bebas key build: dan semua 'compose up' memakai --no-build + --pull never."
+
       - name: Configure SSH key for RHEL transfer
         env:
           SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT }}
         run: |
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
           printf '%s\n' "$SERVER_SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
+          # M-13: pin the RHEL host key instead of disabling host key verification (MITM risk).
+          ssh-keyscan -p "${SERVER_PORT:-22}" -H "$SERVER_HOST" >> ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
 
       - name: Read frontend VITE_* build args from RHEL .env
         env:
@@ -293,8 +326,8 @@ jobs:
             -i ~/.ssh/deploy_key
             -p "${SERVER_PORT:-22}"
             -o BatchMode=yes
-            -o StrictHostKeyChecking=no
-            -o UserKnownHostsFile=/dev/null
+            -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile=~/.ssh/known_hosts
             -o ConnectTimeout=15
           )
           ARGS_FILE="$RUNNER_TEMP/aegisgate-fe.env"
@@ -354,7 +387,7 @@ jobs:
             docker run --rm \
               -v /var/run/docker.sock:/var/run/docker.sock \
               -v "$PWD/.trivyignore:/.trivyignore:ro" \
-              ghcr.io/aquasecurity/trivy:latest image \
+              ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 image \
               --severity HIGH,CRITICAL \
               --ignore-unfixed \
               --ignorefile /.trivyignore \
@@ -363,7 +396,7 @@ jobs:
 
       - name: Upload Trivy Image Scan report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: 5-trivy-image-report-${{ github.run_number }}
           retention-days: 14
@@ -380,8 +413,8 @@ jobs:
             -i ~/.ssh/deploy_key
             -p "${SERVER_PORT:-22}"
             -o BatchMode=yes
-            -o StrictHostKeyChecking=no
-            -o UserKnownHostsFile=/dev/null
+            -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile=~/.ssh/known_hosts
             -o ServerAliveInterval=20
             -o ServerAliveCountMax=15
           )
@@ -448,7 +481,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Compose Up & Auto-Rollback on Failure
-        uses: appleboy/ssh-action@v1.2.0
+        uses: appleboy/ssh-action@7eaf76671a0d7eec5d98ee897acda4f968735a17 # v1.2.0
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
@@ -463,6 +496,15 @@ jobs:
 
             cd "$STACK_DIR"
             PREV_COMMIT="$(cat /tmp/.arahint-gateway-prev-commit 2>/dev/null || true)"
+
+            # Fail-fast: image wajib sudah di-load dari artifact runner sebelum compose dijalankan.
+            # Mencegah compose mencoba build/pull di server (toolchain tidak tersedia di RHEL).
+            for img in "$BE_IMAGE" "$FE_IMAGE"; do
+              if ! docker image inspect "$img" >/dev/null 2>&1; then
+                echo "!! Image ${img} tidak ada di host. Build hanya boleh di GitHub Runner dan ship step harus docker load lebih dulu. Deploy dibatalkan."
+                exit 1
+              fi
+            done
 
             if ! AEGIS_BE_IMAGE="$BE_IMAGE" AEGIS_FE_IMAGE="$FE_IMAGE" \
               docker compose up -d --no-build --pull never --remove-orphans --wait --wait-timeout 120; then

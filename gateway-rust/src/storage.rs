@@ -237,30 +237,68 @@ impl HostDatastores {
     }
 
     /// Atomic per-minute counter in Host Redis. Returns None when Redis is unreachable.
+    /// M-3: INCR + EXPIRE are executed inside a single Lua script so a failed EXPIRE
+    /// can never leave a key without TTL (which would permanently lock out a bucket).
     pub async fn check_redis_rate_limit(&self, bucket_key: &str) -> Option<isize> {
         let mut conn = self.redis_conn.clone()?;
         let redis_key = format!("{}:{}", self.redis_key_prefix, bucket_key);
-
-        let count: i64 = conn.incr(&redis_key, 1).await.ok()?;
-        if count == 1 {
-            let _: Result<bool, _> = conn.expire(&redis_key, 60).await;
-        }
+        const LUA: &str = r#"
+            local c = redis.call('INCR', KEYS[1])
+            if c == 1 or redis.call('TTL', KEYS[1]) < 0 then
+                redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+            end
+            return c
+        "#;
+        let count: i64 = redis::cmd("EVAL")
+            .arg(LUA)
+            .arg(1)
+            .arg(&redis_key)
+            .arg(60)
+            .query_async(&mut conn)
+            .await
+            .ok()?;
         Some(count as isize)
     }
 
     /// Instant Token Revocation check (logout / offboarding) via Host Redis.
-    pub async fn is_token_revoked(&self, jti: Option<&str>, sub: &str) -> bool {
+    /// H-5: returns `None` when Redis is configured but the lookup failed, so the
+    /// caller can fail closed instead of silently accepting a revoked token.
+    pub async fn is_token_revoked(&self, jti: Option<&str>, sub: &str) -> Option<bool> {
         let Some(mut conn) = self.redis_conn.clone() else {
-            return false;
+            // No Redis configured at all: revocation list is not in use.
+            return Some(false);
         };
         if let Some(id) = jti {
             let key = format!("aegis:revoked:jti:{}", id);
-            if conn.exists::<_, bool>(&key).await.unwrap_or(false) {
-                return true;
+            match conn.exists::<_, bool>(&key).await {
+                Ok(true) => return Some(true),
+                Ok(false) => {}
+                Err(_) => return None,
             }
         }
         let sub_key = format!("aegis:revoked:sub:{}", sub);
-        conn.exists::<_, bool>(&sub_key).await.unwrap_or(false)
+        match conn.exists::<_, bool>(&sub_key).await {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+
+    /// H-3: Single-use replay guard for HMAC-SNAP signed requests (SET NX EX).
+    /// Returns Some(true) when the signature is fresh, Some(false) on replay,
+    /// and None when Redis is unavailable.
+    pub async fn claim_hmac_replay(&self, replay_key: &str, ttl_secs: u64) -> Option<bool> {
+        let mut conn = self.redis_conn.clone()?;
+        let key = format!("aegis:hmac:replay:{}", replay_key);
+        let claimed: Option<String> = redis::cmd("SET")
+            .arg(&key)
+            .arg("1")
+            .arg("NX")
+            .arg("EX")
+            .arg(ttl_secs.max(30))
+            .query_async(&mut conn)
+            .await
+            .ok()?;
+        Some(claimed.is_some())
     }
 
     /// Idempotency / Replay Guard via Redis SET NX EX (returns false if duplicate key already processed).
@@ -320,12 +358,16 @@ impl HostDatastores {
     }
 
     /// Optional GET response cache lookup in Host Redis.
+    /// M-5: currently unused — the gateway no longer reads a response cache keyed only by
+    /// `tenant:path` (no query string / subject identity) until a safe key scheme is implemented.
+    #[allow(dead_code)]
     pub async fn get_cached_response(&self, cache_key: &str) -> Option<String> {
         let mut conn = self.redis_conn.clone()?;
         conn.get::<_, Option<String>>(cache_key).await.ok().flatten()
     }
 
     /// Stores GET response payload in Host Redis with TTL.
+    #[allow(dead_code)]
     pub async fn set_cached_response(&self, cache_key: &str, body: &str, ttl_secs: u64) {
         if ttl_secs == 0 {
             return;

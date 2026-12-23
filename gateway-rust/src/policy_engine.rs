@@ -131,8 +131,9 @@ pub fn evaluate_cors_origin(policy: &CorsPolicy, origin: Option<&str>) -> Option
         .map(|s| s.trim().trim_end_matches('/'))
         .filter(|s| !s.is_empty());
     if policy.allow_origins.is_empty() {
+        // M-2: never reflect an arbitrary Origin together with credentials.
         return if policy.allow_credentials {
-            req_origin.map(str::to_string)
+            None
         } else {
             Some("*".to_string())
         };

@@ -8,6 +8,8 @@ CREATE TABLE IF NOT EXISTS gateway_security_policies (
     kill_switch_retry_after_sec INTEGER NOT NULL DEFAULT 120,
     rate_limit_key_strategy     TEXT NOT NULL DEFAULT 'jwt_sub_tenant'
         CHECK (rate_limit_key_strategy IN ('jwt_sub_tenant', 'api_key', 'tenant_service', 'client_ip')),
+    -- L-7: default remains fail_open for backwards compatibility; set fail_closed explicitly
+    -- for payment/core routes (recommended) so Redis outages deny instead of degrade.
     redis_fail_mode             TEXT NOT NULL DEFAULT 'fail_open'
         CHECK (redis_fail_mode IN ('fail_open', 'fail_closed')),
     max_body_bytes              BIGINT NOT NULL DEFAULT 2097152,

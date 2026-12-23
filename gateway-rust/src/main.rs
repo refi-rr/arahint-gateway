@@ -75,6 +75,15 @@ fn spawn_admin_and_hot_reload(
     // Background Task 2: Internal Admin Server on :9090 (/livez, /readyz, /metrics, /config/version)
     rt.spawn(async move {
         let addr: SocketAddr = "0.0.0.0:9090".parse().expect("valid admin socket");
+        // M-8: optional bearer-token auth for the internal admin/metrics endpoints. When the token
+        // is configured, every admin request must present `Authorization: Bearer <token>`.
+        let admin_token: Option<String> = std::env::var("AEGIS_ADMIN_TOKEN")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        if admin_token.is_none() {
+            warn!("AEGIS_ADMIN_TOKEN is not set: :9090 admin/metrics endpoints are unauthenticated. Restrict :9090 to loopback/trusted networks only.");
+        }
         match TcpListener::bind(addr).await {
             Ok(listener) => {
                 info!("Internal Admin & Observability server listening on :9090 (/livez, /readyz, /metrics)");
@@ -84,13 +93,38 @@ fn spawn_admin_and_hot_reload(
                     let m = Arc::clone(&metrics);
                     let ds = Arc::clone(&datastores);
                     let logger = audit_logger.clone();
+                    let admin_token_iter = admin_token.clone();
                     tokio::spawn(async move {
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let m = Arc::clone(&m);
                             let ds = Arc::clone(&ds);
                             let logger = logger.clone();
+                            let expected_token = admin_token_iter.clone();
                             async move {
                                 let path = req.uri().path();
+                                // M-8: enforce bearer-token auth when AEGIS_ADMIN_TOKEN is configured.
+                                let authorized = match expected_token.as_deref() {
+                                    None => true,
+                                    Some(tok) => req
+                                        .headers()
+                                        .get("authorization")
+                                        .and_then(|v| v.to_str().ok())
+                                        .and_then(|v| v.strip_prefix("Bearer "))
+                                        .map(|provided| {
+                                            use subtle::ConstantTimeEq;
+                                            provided.len() == tok.len()
+                                                && bool::from(provided.as_bytes().ct_eq(tok.as_bytes()))
+                                        })
+                                        .unwrap_or(false),
+                                };
+                                if !authorized {
+                                    let resp = Response::builder()
+                                        .status(StatusCode::UNAUTHORIZED)
+                                        .header("Content-Type", "application/json")
+                                        .body(Full::new(Bytes::from_static(b"{\"error\":\"unauthorized\"}")))
+                                        .unwrap();
+                                    return Ok::<_, hyper::Error>(resp);
+                                }
                                 let (status, ctype, body) = match path {
                                     "/livez" => (StatusCode::OK, "application/json", r#"{"status":"alive"}"#.to_string()),
                                     "/readyz" => {

@@ -87,12 +87,20 @@ const gatewayAdminCandidates = Array.from(
   )
 );
 
+const gatewayAdminToken = stripOuterQuotes(process.env.AEGIS_ADMIN_TOKEN || '').trim();
+const gatewayAdminHeaders: Record<string, string> = gatewayAdminToken
+  ? { Authorization: `Bearer ${gatewayAdminToken}` }
+  : {};
+
 async function fetchGatewayAdmin(pathname: string, timeoutMs = 2000): Promise<globalThis.Response> {
   const tryOne = async (base: string): Promise<globalThis.Response> => {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const resp = await fetch(`${base}${pathname}`, { signal: ctrl.signal });
+      const resp = await fetch(`${base}${pathname}`, {
+        headers: gatewayAdminHeaders,
+        signal: ctrl.signal,
+      });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       return resp;
     } finally {
@@ -103,7 +111,10 @@ async function fetchGatewayAdmin(pathname: string, timeoutMs = 2000): Promise<gl
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      return await fetch(`${gatewayAdminCandidates[0]}${pathname}`, { signal: ctrl.signal });
+      return await fetch(`${gatewayAdminCandidates[0]}${pathname}`, {
+        headers: gatewayAdminHeaders,
+        signal: ctrl.signal,
+      });
     } finally {
       clearTimeout(timer);
     }
@@ -738,6 +749,42 @@ function mapServiceRow(r: Record<string, unknown>) {
   };
 }
 
+// M-9: lightweight in-memory fixed-window limiter for unauthenticated/sensitive endpoints.
+const controlPlaneRateBuckets = new Map<string, { count: number; resetAt: number }>();
+function checkControlPlaneRateLimit(key: string, limit: number, windowMs: number): boolean {
+  const now = Date.now();
+  const bucket = controlPlaneRateBuckets.get(key);
+  if (!bucket || bucket.resetAt <= now) {
+    controlPlaneRateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    if (controlPlaneRateBuckets.size > 5000) {
+      for (const [k, v] of controlPlaneRateBuckets) {
+        if (v.resetAt <= now) controlPlaneRateBuckets.delete(k);
+      }
+    }
+    return true;
+  }
+  bucket.count += 1;
+  return bucket.count <= limit;
+}
+function clientRateKey(req: Request, scope: string): string {
+  const ip = (req.ip || req.socket.remoteAddress || 'unknown').toString();
+  return `${scope}:${ip}`;
+}
+
+const CONTROL_PLANE_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com data:",
+  "img-src 'self' data: blob: https:",
+  "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://*.cloudfunctions.net wss://*.firebaseio.com",
+  "frame-src 'self' https://*.firebaseapp.com",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'self'",
+].join('; ');
+
 async function startServer() {
   await initDatastores();
 
@@ -746,20 +793,29 @@ async function startServer() {
   app.use(express.json({ limit: '2mb' }));
 
   app.use((_req, res, next) => {
+    // M-12: baseline browser hardening headers for every Control Plane response.
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Content-Security-Policy', CONTROL_PLANE_CSP);
+    res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(), payment=()');
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     next();
   });
 
   // Public runtime capability discovery (zero secrets exposed)
-  app.get('/api/system/mode', async (_req, res) => {
+  app.get('/api/system/mode', async (req, res) => {
+    // M-9: throttle public probing and never expose raw database error hints.
+    if (!checkControlPlaneRateLimit(clientRateKey(req, 'system-mode'), 240, 60_000)) {
+      res.status(429).json({ error: 'Too many requests.' });
+      return;
+    }
     const pgLive = await probePostgres();
     res.json({
       mode: pgLive ? 'postgres' : 'firestore',
       postgresConfigured: hasPostgresConfig,
       postgresConnected: pgLive,
       postgresErrorCode: !pgLive && hasPostgresConfig ? lastPgError?.code || 'UNREACHABLE' : undefined,
-      postgresHint: !pgLive && hasPostgresConfig ? lastPgError?.hint : undefined,
       redisConnected: redisReady,
       environment: defaultEnv,
       gatewayPublicUrl,
@@ -1114,7 +1170,8 @@ async function startServer() {
           patch.rateLimitRpm || 300,
           patch.rateLimitBurst || 60,
           patch.converterMode || 'passthrough',
-          patch.oauthRequired ?? false,
+          // H-4: fail-closed default — new services require authentication unless explicitly disabled.
+          patch.oauthRequired ?? true,
           spiffe,
           patch.pqcCipherSuite || 'TLSv1.3 / X25519MLKEM768 + ML-DSA-65',
           JSON.stringify(policyFlows),
@@ -1463,6 +1520,14 @@ async function startServer() {
   });
 
   app.post('/api/oauth/token', express.urlencoded({ extended: false }), async (req: Request, res: Response) => {
+    // M-9: rate limit client_credentials exchanges to slow down client-secret brute forcing.
+    if (!checkControlPlaneRateLimit(clientRateKey(req, 'oauth-token'), 120, 60_000)) {
+      res.status(429).json({
+        error: 'slow_down',
+        error_description: 'Too many token requests. Retry later.',
+      });
+      return;
+    }
     if (!pgPool || !pgReady || !pgSchemaReady) {
       res.status(503).json({
         error: 'server_unavailable',
@@ -1975,7 +2040,9 @@ async function startServer() {
   });
 
   // SSRF-safe Live Developer Portal Execution Proxy (forwards strictly to configured GATEWAY_DATA_PLANE_URL)
-  app.post('/api/portal/execute', requireAuth, requirePostgres, async (req: AuthedRequest, res) => {
+  // H-6: server-side execution proxy is restricted to administrators (read-only users must not
+  // be able to replay arbitrary credentials/methods from inside the FE container).
+  app.post('/api/portal/execute', requireAuth, requireAdmin, requirePostgres, async (req: AuthedRequest, res) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const serviceId = typeof body.serviceId === 'string' ? body.serviceId.trim() : '';
     const methodRaw = typeof body.method === 'string' ? body.method.toUpperCase() : 'GET';
@@ -2122,15 +2189,21 @@ async function startServer() {
     }
   });
 
+  // M-11: client-submitted audit entries are namespaced so they can never impersonate
+  // server-generated SECURITY / PROXY audit records.
   app.post('/api/audit-events', requireAuth, requireAdmin, requirePostgres, async (req: AuthedRequest, res) => {
     const body = (req.body || {}) as Record<string, unknown>;
+    const rawEvent =
+      typeof body.event === 'string'
+        ? body.event.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_').slice(0, 64)
+        : '';
     await appendPgAudit({
       tenantId: typeof body.tenantId === 'string' ? body.tenantId : null,
       serviceId: typeof body.apiId === 'string' ? body.apiId : null,
       actor: req.decodedToken?.email || 'admin',
-      eventType: typeof body.event === 'string' ? body.event : 'EVENT',
-      category: typeof body.category === 'string' ? body.category : 'PROXY',
-      detail: typeof body.detail === 'string' ? body.detail : '',
+      eventType: `UI_${rawEvent || 'EVENT'}`.slice(0, 80),
+      category: 'UI_AUDIT',
+      detail: typeof body.detail === 'string' ? body.detail.slice(0, 500) : '',
     });
     res.status(201).json({ ok: true });
   });
