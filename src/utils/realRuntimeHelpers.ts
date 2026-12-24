@@ -111,8 +111,15 @@ export function parsePrometheusMetrics(text: string): ParsedPrometheusMetrics {
   let droppedLogsTotal = 0;
 
   const lines = text.split(/\r?\n/);
+  // Prometheus escapes `"`, `\` and newlines inside label values; accept `\\.` escape sequences.
   const reqRe =
-    /^aegis_requests_total\{tenant="([^"]*)",route_template="([^"]*)",status="(\d+)"\}\s+(\d+(?:\.\d+)?)$/;
+    /^aegis_requests_total\{tenant="((?:[^"\\]|\\.)*)",route_template="((?:[^"\\]|\\.)*)",status="(\d+)"\}\s+(\d+(?:\.\d+)?)$/;
+  const unescapeLabel = (raw: string): string =>
+    raw.replace(/\\(.)/g, (_m, ch: string) => {
+      if (ch === 'n') return '\n';
+      if (ch === 't') return '\t';
+      return ch;
+    });
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
@@ -123,8 +130,8 @@ export function parsePrometheusMetrics(text: string): ParsedPrometheusMetrics {
       const count = Math.round(Number(reqMatch[4]));
       if (Number.isFinite(count)) {
         requests.push({
-          tenant: reqMatch[1],
-          routeTemplate: reqMatch[2],
+          tenant: unescapeLabel(reqMatch[1]),
+          routeTemplate: unescapeLabel(reqMatch[2]),
           status: Number(reqMatch[3]),
           count,
         });
@@ -177,9 +184,20 @@ export function buildSafeGatewayTargetUrl(
   if (rawRel.includes('..') || /%2e%2e/i.test(rawRel)) {
     throw new Error('Path traversal sequences are not allowed.');
   }
+  if (rawRel.includes('\\')) {
+    throw new Error('Backslashes are not allowed in request paths.');
+  }
+  // contextPath normally comes from validated DB rows, but never let it escape its prefix.
+  const trimmedCtx = contextPath.replace(/^\/+|\/+$/g, '');
+  if (trimmedCtx.split('/').some((seg) => seg === '..' || seg === '.')) {
+    throw new Error('Path traversal sequences are not allowed in context path.');
+  }
 
-  const cleanCtx = `/${contextPath.replace(/^\/+|\/+$/g, '')}`;
-  const [pathOnly, queryPart] = rawRel.split('?', 2);
+  const cleanCtx = `/${trimmedCtx}`;
+  const queryDelimiter = rawRel.indexOf('?');
+  const pathOnly = queryDelimiter === -1 ? rawRel : rawRel.slice(0, queryDelimiter);
+  // Preserve the whole query string (including any additional `?` characters).
+  const queryPart = queryDelimiter === -1 ? undefined : rawRel.slice(queryDelimiter + 1);
   const cleanSub = pathOnly.replace(/^\/+/, '');
   const fullPath = cleanSub ? `${cleanCtx}/${cleanSub}` : cleanCtx;
 

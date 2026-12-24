@@ -790,6 +790,23 @@ async function startServer() {
 
   const app = express();
   app.disable('x-powered-by');
+  // M-9: without trust proxy, req.ip behind Nginx/Docker bridge is the proxy address, so every
+  // client shares one rate-limit bucket. Trust loopback/link-local/private proxies by default;
+  // override with AEGIS_TRUST_PROXY (comma-separated IPs/CIDRs, or "false" to disable).
+  const trustProxyRaw = stripOuterQuotes(process.env.AEGIS_TRUST_PROXY || '').trim();
+  if (trustProxyRaw.toLowerCase() === 'false') {
+    app.set('trust proxy', false);
+  } else if (trustProxyRaw) {
+    app.set(
+      'trust proxy',
+      trustProxyRaw
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean)
+    );
+  } else {
+    app.set('trust proxy', ['loopback', 'linklocal', 'uniquelocal']);
+  }
   app.use(express.json({ limit: '2mb' }));
 
   app.use((_req, res, next) => {

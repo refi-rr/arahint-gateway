@@ -88,6 +88,11 @@ function simpleXmlToJson(xml: string): Record<string, unknown> {
     while (match !== null) {
       matchedAny = true;
       const [, key, innerContent] = match;
+      // Never let an XML tag named __proto__/constructor/prototype mutate object prototypes.
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        match = tagRegex.exec(trimmed);
+        continue;
+      }
       const parsedVal = parseInner(innerContent);
       if (key in result) {
         const existingVal = result[key];
@@ -538,9 +543,13 @@ export function generatePingoraYaml(
   return lines.join('\n');
 }
 
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function setNestedPath(target: Record<string, unknown>, dottedPath: string, value: unknown): void {
   const parts = dottedPath.split('.').filter(Boolean);
   if (parts.length === 0) return;
+  // Prototype-pollution guard: reject JOLT destinations that reach Object.prototype.
+  if (parts.some((p) => UNSAFE_OBJECT_KEYS.has(p))) return;
   let cursor: Record<string, unknown> = target;
   for (let i = 0; i < parts.length - 1; i += 1) {
     const key = parts[i];
@@ -598,14 +607,18 @@ export function executePolicyTransformation(
         if (op.operation === 'shift' && op.spec) {
           const shifted: Record<string, unknown> = {};
           for (const [srcKey, destPath] of Object.entries(op.spec)) {
-            if (srcKey in current && typeof destPath === 'string') {
+            if (UNSAFE_OBJECT_KEYS.has(srcKey) || !Object.prototype.hasOwnProperty.call(current, srcKey)) {
+              continue;
+            }
+            if (typeof destPath === 'string') {
               setNestedPath(shifted, destPath, current[srcKey]);
             }
           }
           current = shifted;
         } else if (op.operation === 'default' && op.spec) {
           for (const [key, val] of Object.entries(op.spec)) {
-            if (!(key in current)) {
+            if (UNSAFE_OBJECT_KEYS.has(key)) continue;
+            if (!Object.prototype.hasOwnProperty.call(current, key)) {
               current[key] = val;
             }
           }

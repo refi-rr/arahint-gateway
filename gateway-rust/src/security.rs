@@ -126,16 +126,36 @@ pub fn resolve_client_ip(peer_ip: IpAddr, xff_header: Option<&str>, trusted_prox
     peer_ip
 }
 
-/// SSRF Guard for dynamic upstream URLs & callouts (blocks loopback, private, and metadata IPs).
+fn is_safe_callout_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    !v4.is_loopback()
+        && !v4.is_private()
+        && !v4.is_link_local()
+        && !v4.is_unspecified()
+        && !v4.is_multicast()
+        && !v4.is_broadcast()
+        && o[0] != 0
+        // CGNAT 100.64.0.0/10
+        && !(o[0] == 100 && (64..=127).contains(&o[1]))
+        // Benchmarking 198.18.0.0/15
+        && !(o[0] == 198 && (o[1] == 18 || o[1] == 19))
+}
+
+fn hextets_to_ipv4(hi: u16, lo: u16) -> std::net::Ipv4Addr {
+    std::net::Ipv4Addr::new(
+        (hi >> 8) as u8,
+        (hi & 0xff) as u8,
+        (lo >> 8) as u8,
+        (lo & 0xff) as u8,
+    )
+}
+
+/// SSRF Guard for dynamic upstream URLs & callouts (blocks loopback, private, link-local,
+/// CGNAT, multicast and metadata IPs, including IPv4-mapped / IPv4-compatible / 6to4 / NAT64
+/// encodings of blocked IPv4 ranges).
 pub fn is_safe_callout_ip(addr: IpAddr) -> bool {
     match addr {
-        IpAddr::V4(v4) => {
-            !v4.is_loopback()
-                && !v4.is_private()
-                && !v4.is_link_local()
-                && !v4.is_unspecified()
-                && v4.octets() != [169, 254, 169, 254]
-        }
+        IpAddr::V4(v4) => is_safe_callout_ipv4(v4),
         IpAddr::V6(v6) => {
             if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
                 return false;
@@ -152,17 +172,25 @@ pub fn is_safe_callout_ip(addr: IpAddr) -> bool {
             // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) addresses must be
             // validated with the IPv4 rules to prevent SSRF via mapped loopback/private ranges.
             if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_safe_callout_ip(IpAddr::V4(mapped));
+                return is_safe_callout_ipv4(mapped);
             }
             if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
             {
-                let v4 = std::net::Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    (segs[6] & 0xff) as u8,
-                    (segs[7] >> 8) as u8,
-                    (segs[7] & 0xff) as u8,
-                );
-                return is_safe_callout_ip(IpAddr::V4(v4));
+                return is_safe_callout_ipv4(hextets_to_ipv4(segs[6], segs[7]));
+            }
+            // 6to4 2002::/16 embeds the IPv4 address in hextets 1-2.
+            if segs[0] == 0x2002 {
+                return is_safe_callout_ipv4(hextets_to_ipv4(segs[1], segs[2]));
+            }
+            // NAT64 64:ff9b::/96 embeds the IPv4 address in hextets 6-7.
+            if segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+            {
+                return is_safe_callout_ipv4(hextets_to_ipv4(segs[6], segs[7]));
             }
             true
         }
@@ -687,5 +715,121 @@ impl MobileAttestationVerifier {
              refusing assertion for app_id={} (fail-closed). Use Android Play Integrity or disable iOS attestation.",
             app_id
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+    use std::str::FromStr;
+
+    fn ip(s: &str) -> IpAddr {
+        IpAddr::from_str(s).expect("valid ip literal")
+    }
+
+    fn nets(list: &[&str]) -> Vec<IpNet> {
+        list.iter().map(|s| s.parse().expect("valid cidr")).collect()
+    }
+
+    #[test]
+    fn resolve_client_ip_ignores_xff_from_untrusted_peer() {
+        let trusted = nets(&["10.0.0.0/8"]);
+        assert_eq!(
+            resolve_client_ip(ip("203.0.113.10"), Some("1.2.3.4"), &trusted),
+            ip("203.0.113.10")
+        );
+    }
+
+    #[test]
+    fn resolve_client_ip_uses_rightmost_untrusted_hop() {
+        let trusted = nets(&["10.0.0.0/8", "172.16.0.0/12"]);
+        let peer = ip("10.0.0.5");
+        let xff = "6.6.6.6, 203.0.113.7, 172.16.0.9, 10.0.0.8";
+        assert_eq!(resolve_client_ip(peer, Some(xff), &trusted), ip("203.0.113.7"));
+    }
+
+    #[test]
+    fn resolve_client_ip_falls_back_to_peer_when_chain_is_all_trusted_or_invalid() {
+        let trusted = nets(&["10.0.0.0/8"]);
+        let peer = ip("10.0.0.5");
+        assert_eq!(resolve_client_ip(peer, Some("10.1.1.1, 10.2.2.2"), &trusted), peer);
+        assert_eq!(resolve_client_ip(peer, Some("not-an-ip"), &trusted), peer);
+        assert_eq!(resolve_client_ip(peer, None, &trusted), peer);
+    }
+
+    #[test]
+    fn is_safe_callout_ip_blocks_private_loopback_metadata_and_multicast() {
+        for blocked in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "0.0.0.0",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+            "2002:7f00:1::1",
+            "64:ff9b::a9fe:a9fe",
+        ] {
+            assert!(!is_safe_callout_ip(ip(blocked)), "expected blocked: {}", blocked);
+        }
+    }
+
+    #[test]
+    fn is_safe_callout_ip_allows_public_addresses() {
+        for allowed in [
+            "93.184.216.34",
+            "8.8.8.8",
+            "2606:4700:4700::1111",
+            "2002:5db8:d822::1",
+            "64:ff9b::5db8:d822",
+        ] {
+            assert!(is_safe_callout_ip(ip(allowed)), "expected allowed: {}", allowed);
+        }
+    }
+
+    #[test]
+    fn check_json_threat_enforces_size_and_depth_without_false_positives_on_strings() {
+        assert!(check_json_threat(br#"{"a":"}}}}{{[[[["}"#, 1024, 2).is_ok());
+        assert!(check_json_threat(br#"{"a":{"b":{"c":1}}}"#, 1024, 2).is_err());
+        assert!(check_json_threat(b"12345", 4, 16).is_err());
+    }
+
+    #[test]
+    fn scrub_pii_redacts_bearer_nik_and_npwp() {
+        let raw = "Authorization: Bearer abc.def.ghi NIK 3201012345678901 NPWP 12.345.678.9-012.345";
+        let out = scrub_pii(raw);
+        assert!(!out.contains("abc.def.ghi"));
+        assert!(!out.contains("3201012345678901"));
+        assert!(!out.contains("12.345.678.9-012.345"));
+        assert!(out.contains("Bearer [REDACTED]"));
+    }
+
+    #[test]
+    fn verify_hmac_snap_signature_accepts_valid_and_rejects_tampered() {
+        let secret = b"top-secret";
+        let payload = "GET:/v1/ping:1700000000";
+        let mut mac = HmacSha256::new_from_slice(secret).expect("hmac key");
+        mac.update(payload.as_bytes());
+        let sig = hex::encode(mac.finalize().into_bytes());
+        let now_ts = Utc::now().timestamp().to_string();
+
+        assert!(verify_hmac_snap_signature(secret, payload, &sig, Some(&now_ts), 60, false).is_ok());
+        assert!(verify_hmac_snap_signature(secret, "tampered", &sig, Some(&now_ts), 60, false).is_err());
+        assert!(verify_hmac_snap_signature(secret, payload, &sig, None, 60, false).is_err());
+        let old_ts = (Utc::now().timestamp() - 3600).to_string();
+        assert!(verify_hmac_snap_signature(secret, payload, &sig, Some(&old_ts), 60, false).is_err());
     }
 }

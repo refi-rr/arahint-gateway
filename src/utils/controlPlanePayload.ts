@@ -73,7 +73,10 @@ export function normalizeSlug(raw: string, fallback = 'item'): string {
     .trim()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 64);
+    .slice(0, 64)
+    // A 64-char cut can end on a hyphen; strip again before validating so we never fall back
+    // to the default slug for an otherwise valid long name.
+    .replace(/-+$/g, '');
   if (!cleaned || !SLUG_PATTERN.test(cleaned)) {
     return fallback;
   }
@@ -97,13 +100,105 @@ export function pqcCipherLabelForProfile(profile: PqcProfile): string {
   return 'TLSv1.3 / X25519MLKEM768 + ML-DSA-65';
 }
 
+function isBlockedIpv4Octets(a: number, b: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function ipv4ToHextets(dotted: string): number[] | null {
+  const m = dotted.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return null;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (octets.some((o) => o > 255)) return null;
+  return [(octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]];
+}
+
+/** Expands an IPv6 literal (with optional `::` and embedded IPv4) into 8 hextets. */
+function parseIpv6Hextets(host: string): number[] | null {
+  if (!host.includes(':')) return null;
+  const zoneIdx = host.indexOf('%');
+  const clean = zoneIdx >= 0 ? host.slice(0, zoneIdx) : host;
+  const dbl = clean.indexOf('::');
+  if (dbl !== -1 && clean.indexOf('::', dbl + 2) !== -1) return null;
+
+  const expandSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const out: number[] = [];
+    for (const group of side.split(':')) {
+      if (group.includes('.')) {
+        const v4 = ipv4ToHextets(group);
+        if (!v4) return null;
+        out.push(...v4);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+        out.push(parseInt(group, 16));
+      }
+    }
+    return out;
+  };
+
+  if (dbl >= 0) {
+    const head = expandSide(clean.slice(0, dbl));
+    const tail = expandSide(clean.slice(dbl + 2));
+    if (!head || !tail) return null;
+    const fill = 8 - head.length - tail.length;
+    if (fill < 1) return null;
+    return [...head, ...new Array<number>(fill).fill(0), ...tail];
+  }
+  const parts = expandSide(clean);
+  if (!parts || parts.length !== 8) return null;
+  return parts;
+}
+
+function hextetsToV4(hi: number, lo: number): [number, number, number, number] {
+  return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+}
+
+function isBlockedIpv6(host: string): boolean {
+  const h = parseIpv6Hextets(host);
+  if (!h) return false;
+  if (h.every((v) => v === 0)) return true; // ::
+  if (h.slice(0, 7).every((v) => v === 0) && h[7] === 1) return true; // ::1
+  if ((h[0] & 0xff00) === 0xff00) return true; // multicast ff00::/8
+  if ((h[0] & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+  if ((h[0] & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
+
+  const checkV4 = (hi: number, lo: number): boolean => {
+    const [a, b] = hextetsToV4(hi, lo);
+    return isBlockedIpv4Octets(a, b);
+  };
+  // IPv4-mapped ::ffff:0:0/96 (Node URL normalizes [::ffff:127.0.0.1] to [::ffff:7f00:1])
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+    return checkV4(h[6], h[7]);
+  }
+  // IPv4-compatible ::/96 (deprecated, e.g. ::127.0.0.1)
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+    return checkV4(h[6], h[7]);
+  }
+  // 6to4 2002::/16 embeds the IPv4 in hextets 1-2
+  if (h[0] === 0x2002) return checkV4(h[1], h[2]);
+  // NAT64 64:ff9b::/96 embeds the IPv4 in hextets 6-7
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+    return checkV4(h[6], h[7]);
+  }
+  return false;
+}
+
 /**
  * M-10: SSRF guard for upstream targets. Blocks loopback, RFC1918 private, link-local,
- * CGNAT, multicast and IPv6 ULA/link-local literals plus localhost hostnames. Operators that
- * genuinely proxy to private networks must opt in with AEGIS_ALLOW_PRIVATE_UPSTREAMS=true.
+ * CGNAT, multicast and IPv6 ULA/link-local literals (including IPv4-mapped / 6to4 / NAT64
+ * forms), FQDN `localhost.`, and cloud metadata hostnames. Operators that genuinely proxy to
+ * private networks must opt in with AEGIS_ALLOW_PRIVATE_UPSTREAMS=true.
  */
 export function isBlockedUpstreamHost(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  // Strip brackets and trailing FQDN dots: `localhost.` and `127.0.0.1.` resolve like the bare form.
+  const host = hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
   if (!host) return true;
   const allowPrivate =
     typeof process !== 'undefined' && process.env?.AEGIS_ALLOW_PRIVATE_UPSTREAMS === 'true';
@@ -111,25 +206,15 @@ export function isBlockedUpstreamHost(hostname: string): boolean {
   if (host === 'localhost' || host.endsWith('.localhost') || host === 'localhost.localdomain') {
     return true;
   }
+  // Cloud metadata hostnames resolve to link-local / metadata addresses.
+  if (host === 'metadata.google.internal' || host === 'metadata.goog' || host === 'instance-data') {
+    return true;
+  }
   const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (v4) {
-    const a = Number(v4[1]);
-    const b = Number(v4[2]);
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a >= 224) return true;
-    return false;
+    return isBlockedIpv4Octets(Number(v4[1]), Number(v4[2]));
   }
-  if (host.includes(':')) {
-    if (host === '::' || host === '::1') return true;
-    if (/^f[cd]/.test(host)) return true;
-    if (/^fe[89ab]/.test(host)) return true;
-    if (host.startsWith('::ffff:')) return isBlockedUpstreamHost(host.slice(7));
-    return false;
-  }
+  if (host.includes(':')) return isBlockedIpv6(host);
   return false;
 }
 
@@ -202,10 +287,7 @@ export function validateTenantInput(
     : 'active';
 
   const pqcProfile = normalizePqcProfile(body.pqcProfile);
-  const rawRpm = Number(body.rateLimitRpm);
-  const rateLimitRpm = Number.isFinite(rawRpm)
-    ? Math.max(10, Math.min(1_000_000, Math.round(rawRpm)))
-    : 600;
+  const rateLimitRpm = clampInt(body.rateLimitRpm, 600, 10, 1_000_000);
 
   return {
     ok: true,
@@ -213,10 +295,31 @@ export function validateTenantInput(
   };
 }
 
+function coerceOptionalNumber(val: unknown): number | undefined {
+  // `Number(null)`, `Number('')` and `Number(false)` are 0; keep them "not provided".
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') {
+    return undefined;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 function clampInt(val: unknown, fallback: number, min: number, max: number): number {
+  // `Number(null)`, `Number('')` and `Number(false)` are 0 (finite) and would silently clamp to
+  // `min`; treat missing/blank/boolean values as "not provided" instead.
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') {
+    return fallback;
+  }
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function coerceBool(val: unknown, fallback = false): boolean {
+  if (typeof val === 'boolean') return val;
+  if (val === 'true' || val === 1 || val === '1') return true;
+  if (val === 'false' || val === 0 || val === '0' || val === null) return false;
+  return fallback;
 }
 
 function sanitizeStringList(val: unknown, maxItems: number, maxLen: number): string[] {
@@ -239,7 +342,7 @@ export function sanitizeProductionPolicy(raw: unknown): ProductionBaselinePolicy
   const attestMode = typeof obj.mobileAttestationMode === 'string' ? obj.mobileAttestationMode.trim() : '';
 
   return {
-    killSwitchEnabled: Boolean(obj.killSwitchEnabled),
+    killSwitchEnabled: coerceBool(obj.killSwitchEnabled),
     killSwitchRetryAfterSec: clampInt(obj.killSwitchRetryAfterSec, 120, 5, 86_400),
     rateLimitKeyStrategy: VALID_RL_KEY.has(rlKey as RateLimitKeyStrategy)
       ? (rlKey as RateLimitKeyStrategy)
@@ -254,10 +357,11 @@ export function sanitizeProductionPolicy(raw: unknown): ProductionBaselinePolicy
     oasValidationMode: VALID_OAS_MODE.has(oasMode as OasValidationMode)
       ? (oasMode as OasValidationMode)
       : 'shadow',
-    hmacSnapEnabled: Boolean(obj.hmacSnapEnabled),
+    hmacSnapEnabled: coerceBool(obj.hmacSnapEnabled),
     hmacTimestampWindowSec: clampInt(obj.hmacTimestampWindowSec, 300, 30, 3600),
-    idempotencyRequired: Boolean(obj.idempotencyRequired),
-    piiScrubbingEnabled: obj.piiScrubbingEnabled === undefined ? true : Boolean(obj.piiScrubbingEnabled),
+    idempotencyRequired: coerceBool(obj.idempotencyRequired),
+    piiScrubbingEnabled:
+      obj.piiScrubbingEnabled === undefined ? true : coerceBool(obj.piiScrubbingEnabled, true),
     responseCacheTtlSec: clampInt(obj.responseCacheTtlSec, 0, 0, 86_400),
     cbFailureThreshold: clampInt(obj.cbFailureThreshold, 5, 1, 100),
     cbOpenSeconds: clampInt(obj.cbOpenSeconds, 30, 5, 3600),
@@ -270,7 +374,7 @@ export function sanitizeProductionPolicy(raw: unknown): ProductionBaselinePolicy
       : 'off',
     androidPackageNames: sanitizeStringList(obj.androidPackageNames, 24, 160),
     androidCertSha256Digests: sanitizeStringList(obj.androidCertSha256Digests, 24, 128),
-    androidRequireStrongIntegrity: Boolean(obj.androidRequireStrongIntegrity),
+    androidRequireStrongIntegrity: coerceBool(obj.androidRequireStrongIntegrity),
     iosTeamId: typeof obj.iosTeamId === 'string' ? obj.iosTeamId.trim().slice(0, 32) : '',
     iosBundleIds: sanitizeStringList(obj.iosBundleIds, 24, 160),
     attestationNonceTtlSec: clampInt(obj.attestationNonceTtlSec, 180, 30, 900),
@@ -365,12 +469,12 @@ export function sanitizeServicePatch(body: Record<string, unknown>): SanitizedSe
     patch.loadBalancerAlgo = body.loadBalancerAlgo as LoadBalancerAlgo;
   }
   if (body.rateLimitRpm !== undefined) {
-    const n = Number(body.rateLimitRpm);
-    if (Number.isFinite(n)) patch.rateLimitRpm = Math.max(1, Math.min(1_000_000, Math.round(n)));
+    const n = coerceOptionalNumber(body.rateLimitRpm);
+    if (n !== undefined) patch.rateLimitRpm = Math.max(1, Math.min(1_000_000, Math.round(n)));
   }
   if (body.rateLimitBurst !== undefined) {
-    const n = Number(body.rateLimitBurst);
-    if (Number.isFinite(n)) patch.rateLimitBurst = Math.max(1, Math.min(100_000, Math.round(n)));
+    const n = coerceOptionalNumber(body.rateLimitBurst);
+    if (n !== undefined) patch.rateLimitBurst = Math.max(1, Math.min(100_000, Math.round(n)));
   }
   if (typeof body.converterMode === 'string' && VALID_CONVERTER.has(body.converterMode as ConverterMode)) {
     patch.converterMode = body.converterMode as ConverterMode;
